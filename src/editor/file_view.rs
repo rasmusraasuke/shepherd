@@ -112,6 +112,27 @@ impl OpenFiles {
                         file.editor.set_hover_text(pos, Path::new(&path), &text);
                     }
                 }
+                Event::Completion {
+                    path,
+                    pos,
+                    items,
+                    incomplete,
+                } => {
+                    if let Some(file) = self.files.get_mut(&path) {
+                        file.editor
+                            .set_completions(pos, Path::new(&path), items, incomplete);
+                    }
+                }
+                Event::Resolved {
+                    path,
+                    pos,
+                    index,
+                    item,
+                } => {
+                    if let Some(file) = self.files.get_mut(&path) {
+                        file.editor.set_resolved(pos, index, &item);
+                    }
+                }
                 Event::Definition { path, start, .. } => {
                     self.reveal = Some(Reveal {
                         path,
@@ -130,6 +151,12 @@ impl OpenFiles {
             }
             if let Some(pos) = file.editor.take_definition_request() {
                 self.lsp.definition(path, pos);
+            }
+            if let Some(pos) = file.editor.take_completion_request() {
+                self.lsp.complete(path, pos);
+            }
+            if let Some((pos, index, item)) = file.editor.take_resolve_request() {
+                self.lsp.resolve(path, pos, index, item);
             }
         }
     }

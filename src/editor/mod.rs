@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod code;
+pub mod completion;
 pub mod file_view;
 pub mod highlight;
 pub mod image_view;
@@ -17,6 +18,7 @@ use eframe::egui::{
 
 use buffer::{Buffer, Move, Pos};
 use code::CodeStyle;
+use completion::{Choice, Completions};
 use highlight::Highlighter;
 use markdown::Block;
 
@@ -44,6 +46,8 @@ pub struct Editor {
     diagnostics: Arc<Vec<Diagnostic>>,
     hover: Option<Hover>,
     definition: Option<Pos>,
+    completions: Option<Completions>,
+    completion_request: Option<Pos>,
 }
 
 struct Hover {
@@ -315,8 +319,8 @@ fn change_layout(ui: &egui::Ui, hunk: &Hunk, max_width: f32) -> DiffLayout {
     }
 }
 
-fn hover_blocks(ui: &mut egui::Ui, blocks: &[Block]) {
-    let mut left = HOVER_LINES;
+fn hover_blocks(ui: &mut egui::Ui, blocks: &[Block], lines: usize) {
+    let mut left = lines;
     for block in blocks {
         if left == 0 {
             ui.weak("…");
@@ -602,6 +606,75 @@ impl Editor {
 
     pub fn take_definition_request(&mut self) -> Option<Pos> {
         self.definition.take()
+    }
+
+    pub fn take_completion_request(&mut self) -> Option<Pos> {
+        self.completion_request.take()
+    }
+
+    pub fn set_completions(
+        &mut self,
+        pos: Pos,
+        path: &Path,
+        items: Vec<crate::lsp::completion::Completion>,
+        incomplete: bool,
+    ) {
+        if let Some(completions) = &mut self.completions {
+            completions.set_items(pos, path, items, incomplete);
+        }
+    }
+
+    pub fn take_resolve_request(&mut self) -> Option<(Pos, usize, serde_json::Value)> {
+        self.completions.as_mut()?.take_resolve()
+    }
+
+    pub fn set_resolved(&mut self, pos: Pos, index: usize, item: &serde_json::Value) {
+        if let Some(completions) = &mut self.completions {
+            completions.resolved(pos, index, item);
+        }
+    }
+
+    fn complete(&mut self, buffer: &Buffer) {
+        self.completions = Some(Completions::new(buffer));
+        self.completion_request = Some(buffer.cursor());
+    }
+
+    fn complete_while_typing(&mut self, ui: &egui::Ui, buffer: &mut Buffer) -> bool {
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) {
+            self.complete(buffer);
+        }
+        let choice = self
+            .completions
+            .as_mut()
+            .map_or(Choice::None, |completions| completions.keys(ui));
+        match choice {
+            Choice::Accept(index) => {
+                if let Some(completions) = self.completions.take() {
+                    completions.accept(index, buffer);
+                }
+                true
+            }
+            Choice::Close => {
+                self.completions = None;
+                true
+            }
+            Choice::None => false,
+        }
+    }
+
+    fn complete_typed(&mut self, buffer: &Buffer) {
+        if !completion::triggers(buffer) {
+            return;
+        }
+        match &mut self.completions {
+            Some(completions) if completions.starts_at(buffer) => {
+                if completions.wants_more() {
+                    completions.asked(buffer.cursor());
+                    self.completion_request = Some(buffer.cursor());
+                }
+            }
+            _ => self.complete(buffer),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -943,7 +1016,7 @@ impl Editor {
                         if !found.is_empty() {
                             ui.separator();
                         }
-                        hover_blocks(ui, text);
+                        hover_blocks(ui, text, HOVER_LINES);
                     }
                 });
             });
@@ -1038,7 +1111,15 @@ impl Editor {
         if took_focus {
             response.request_focus();
         }
-        if response.clicked_elsewhere() {
+        let completion_popup = self
+            .completions
+            .as_ref()
+            .and_then(|completions| completions.rect);
+        let on_popup = completion_popup.is_some_and(|popup| {
+            ui.input(|i| i.pointer.interact_pos())
+                .is_some_and(|pointer| popup.contains(pointer))
+        });
+        if response.clicked_elsewhere() && !on_popup {
             response.surrender_focus();
         }
         self.active = response.has_focus() || find_has_focus;
@@ -1047,17 +1128,33 @@ impl Editor {
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
-                escape: false,
+                escape: completion_popup.is_some(),
             };
             ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
-            if self.navigable && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-                self.definition = Some(buffer.cursor());
-            }
             let before = (buffer.cursor(), buffer.revision());
+            if self.navigable {
+                if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+                    self.definition = Some(buffer.cursor());
+                }
+                self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
+            }
+            let typed = ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))))
+            });
             for event in ui.input(|i| i.events.clone()) {
                 handle_event(ui.ctx(), buffer, event, page_rows);
             }
+            if self.navigable && typed {
+                self.complete_typed(buffer);
+            }
             self.scroll_to_cursor |= before != (buffer.cursor(), buffer.revision());
+        }
+        if self.completions.as_mut().is_some_and(|completions| {
+            !(response.has_focus() || on_popup) || !completions.still_fits(buffer)
+        }) {
+            self.completions = None;
         }
         let hovered = response
             .hover_pos()
@@ -1218,6 +1315,21 @@ impl Editor {
                     should_interrupt_composition: false,
                 })
             });
+        }
+        let picked = self.completions.as_mut().and_then(|completions| {
+            let line = layout(ui, &buffer.lines()[cursor.line]);
+            let word = egui::Rect::from_min_max(
+                egui::pos2(x_at(&line, completions.start().col), row_top(cursor_row)),
+                egui::pos2(x, row_top(cursor_row + 1)),
+            );
+            completions.ui(ui, response.id, word)
+        });
+        if let Some(index) = picked
+            && let Some(completions) = self.completions.take()
+        {
+            completions.accept(index, buffer);
+            response.request_focus();
+            self.scroll_to_cursor = true;
         }
         if std::mem::take(&mut self.center_cursor) {
             self.scroll_to_cursor = false;
@@ -1494,5 +1606,248 @@ mod tests {
                 .iter()
                 .all(|command| !matches!(command, egui::OutputCommand::OpenUrl(_)))
         );
+    }
+
+    fn item(label: &str, text: &str, snippet: bool) -> crate::lsp::completion::Completion {
+        crate::lsp::completion::Completion {
+            label: label.to_string(),
+            detail: String::new(),
+            kind: 3,
+            filter: label.to_string(),
+            range: None,
+            text: text.to_string(),
+            snippet,
+            extra: Vec::new(),
+            signature: String::new(),
+            documentation: None,
+            item: serde_json::json!({"label": label}),
+            resolved: false,
+        }
+    }
+
+    fn completion_harness(
+        text: &str,
+        cursor: Pos,
+    ) -> egui_kittest::Harness<'static, (Editor, Buffer)> {
+        let mut harness = egui_kittest::Harness::builder().build_ui_state(
+            |ui, (editor, buffer): &mut (Editor, Buffer)| {
+                editor.set_language_server(true, Arc::default());
+                editor.ui(
+                    ui,
+                    "a.kt",
+                    buffer,
+                    None,
+                    None,
+                    &[],
+                    false,
+                    &mut false,
+                    &mut None,
+                );
+            },
+            (Editor::default(), Buffer::new(text)),
+        );
+        harness.set_size(Vec2::new(800.0, 400.0));
+        harness.state_mut().1.set_cursor(cursor, false);
+        harness.state_mut().0.focus();
+        harness.run_ok();
+        harness
+    }
+
+    fn documented(label: &str, docs: &str) -> crate::lsp::completion::Completion {
+        crate::lsp::completion::Completion {
+            documentation: Some(docs.to_string()),
+            resolved: true,
+            ..item(label, label, false)
+        }
+    }
+
+    fn open_completions(
+        harness: &mut egui_kittest::Harness<'static, (Editor, Buffer)>,
+    ) -> egui::Rect {
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Space);
+        harness.run_ok();
+        let pos = harness.state_mut().0.take_completion_request().unwrap();
+        harness.state_mut().0.set_completions(
+            pos,
+            Path::new("a.kt"),
+            vec![
+                documented(
+                    "lines",
+                    &"All the lines of the text, split where it breaks. ".repeat(8),
+                ),
+                documented("length", "How long it is"),
+            ],
+            false,
+        );
+        harness.run_steps(4);
+        harness.get_by_label("lines").rect()
+    }
+
+    #[test]
+    fn grows_the_completions_and_their_docs_as_they_arrive() {
+        let mut harness = completion_harness(&"\n".repeat(30), Pos::new(1, 0));
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Space);
+        harness.run_ok();
+        let pos = harness.state_mut().0.take_completion_request().unwrap();
+        let first = || item("Copy0", "Copy0", false);
+        let path = Path::new("a.rs");
+        harness
+            .state_mut()
+            .0
+            .set_completions(pos, path, vec![first()], true);
+        harness.run_steps(4);
+        let mut items: Vec<_> = (0..15)
+            .map(|i| item(&format!("Copy{i}"), "c", false))
+            .collect();
+        items[0] = crate::lsp::completion::Completion {
+            signature: "trait Copy".to_string(),
+            ..first()
+        };
+        harness
+            .state_mut()
+            .0
+            .set_completions(pos, path, items, false);
+        harness.run_steps(4);
+        let docs = "Types whose values can be duplicated.\n\n".repeat(30);
+        harness.state_mut().0.set_resolved(
+            pos,
+            0,
+            &serde_json::json!({"label": "Copy0", "detail": "trait Copy", "documentation": docs}),
+        );
+        harness.run_steps(4);
+        let row = harness.get_by_label("Copy0").rect();
+        let tenth = harness.get_by_label("Copy9").rect();
+        assert!(tenth.top() > row.top() + row.height() * 8.5, "{tenth:?}");
+        let screen = harness.ctx.content_rect();
+        assert!(screen.contains_rect(tenth), "{tenth:?}");
+        let popups: Vec<egui::Rect> = harness.ctx.memory(|memory| {
+            memory
+                .areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Foreground)
+                .filter_map(|layer| memory.area_rect(layer.id))
+                .collect()
+        });
+        let list = popups.iter().find(|popup| popup.contains(row.center()));
+        assert!(
+            list.is_some_and(|list| list.height() > row.height() * 9.5),
+            "{list:?}"
+        );
+        let docs = popups.iter().find(|popup| popup.left() > row.right());
+        assert!(docs.is_some_and(|docs| docs.height() > 300.0), "{docs:?}");
+    }
+
+    #[test]
+    fn fits_the_completions_to_their_names_and_gives_the_docs_room() {
+        let text = "\n".repeat(30);
+        let mut harness = completion_harness(&text, Pos::new(1, 0));
+        let row = open_completions(&mut harness);
+        let docs = harness
+            .get_by_label_contains("All the lines of the text")
+            .rect();
+        assert!(row.width() < 300.0, "{row:?}");
+        assert!(docs.left() > row.right(), "{docs:?} {row:?}");
+        assert!(docs.width() >= 300.0, "{docs:?}");
+        assert!(row.top() > 30.0 && row.top() < 60.0, "{row:?}");
+
+        let mut harness = completion_harness(&text, Pos::new(19, 0));
+        let low = open_completions(&mut harness);
+        let editor = harness.get_by_label("Editor").rect();
+        let line_height = (row.top() - 4.0 - editor.top()) / 2.0;
+        let cursor_top = editor.top() + 19.0 * line_height;
+        assert!(
+            low.bottom() < cursor_top && low.bottom() > cursor_top - 40.0,
+            "{low:?} {cursor_top}"
+        );
+        assert_eq!(low.left(), row.left());
+    }
+
+    #[test]
+    fn completes_what_is_typed_from_the_items_of_the_server() {
+        let mut harness = completion_harness("val x = \n", Pos::new(0, 8));
+        harness.event(egui::Event::Text("l".to_string()));
+        harness.run_ok();
+        assert_eq!(
+            harness.state_mut().0.take_completion_request(),
+            Some(Pos::new(0, 9))
+        );
+        harness.event(egui::Event::Text("i".to_string()));
+        harness.run_ok();
+        assert_eq!(harness.state_mut().0.take_completion_request(), None);
+        harness.state_mut().0.set_completions(
+            Pos::new(0, 9),
+            Path::new("a.kt"),
+            vec![
+                item("lines", "lines", false),
+                item("print", "print", false),
+                item("listOf", "listOf($0)", true),
+            ],
+            false,
+        );
+        harness.run_ok();
+        assert!(harness.query_by_label("print").is_none());
+        assert!(harness.query_by_label("lines").is_some());
+        assert_eq!(
+            harness.state_mut().0.take_resolve_request(),
+            Some((Pos::new(0, 9), 0, serde_json::json!({"label": "lines"})))
+        );
+        harness.state_mut().0.set_resolved(
+            Pos::new(0, 9),
+            0,
+            &serde_json::json!({"label": "lines", "detail": "val lines: List<String>",
+                "documentation": {"kind": "markdown", "value": "All the **lines** of the text"}}),
+        );
+        harness.run_ok();
+        assert!(
+            harness
+                .query_by_label_contains("val lines: List<String>")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains("All the lines of the text")
+                .is_some()
+        );
+        assert_eq!(harness.state_mut().0.take_resolve_request(), None);
+        harness.key_press(Key::ArrowDown);
+        harness.run_ok();
+        assert!(
+            harness
+                .query_by_label_contains("All the lines of the text")
+                .is_none()
+        );
+        assert_eq!(
+            harness.state_mut().0.take_resolve_request(),
+            Some((Pos::new(0, 9), 2, serde_json::json!({"label": "listOf"})))
+        );
+        harness.key_press(Key::Enter);
+        harness.run_ok();
+        assert_eq!(harness.state().1.text(), "val x = listOf()\n");
+        assert_eq!(harness.state().1.cursor(), Pos::new(0, 15));
+        assert!(harness.query_by_label("lines").is_none());
+        harness.state_mut().1.undo();
+        assert_eq!(harness.state().1.text(), "val x = li\n");
+
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Space);
+        harness.run_ok();
+        assert_eq!(
+            harness.state_mut().0.take_completion_request(),
+            Some(Pos::new(0, 10))
+        );
+        harness.state_mut().0.set_completions(
+            Pos::new(0, 10),
+            Path::new("a.kt"),
+            vec![item("lines", "lines", false)],
+            false,
+        );
+        harness.run_ok();
+        harness.key_press(Key::Escape);
+        harness.run_ok();
+        assert!(harness.query_by_label("lines").is_none());
+        assert!(harness.state().0.is_active());
+        harness.event(egui::Event::Text("n".to_string()));
+        harness.run_ok();
+        assert_eq!(harness.state().1.text(), "val x = lin\n");
     }
 }

@@ -280,6 +280,15 @@ fn initialize_params(root: &Path) -> Value {
                 "synchronization": {"didSave": true},
                 "hover": {"contentFormat": ["markdown", "plaintext"]},
                 "definition": {"linkSupport": true},
+                "completion": {
+                    "completionItem": {
+                        "snippetSupport": true,
+                        "insertReplaceSupport": true,
+                        "labelDetailsSupport": true,
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "resolveSupport": {"properties": ["documentation", "detail"]}
+                    }
+                },
                 "publishDiagnostics": {}
             }
         }

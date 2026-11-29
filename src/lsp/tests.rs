@@ -452,3 +452,142 @@ fn looks_for_a_server_away_from_the_editor() {
             .starts_with("No problems: no language server is running")
     );
 }
+
+#[test]
+fn asks_for_completions_and_reads_their_edits() {
+    let dir = TempDir::new("lsp-completion");
+    let (mut lsp, mut peer) = started(&dir);
+    lsp.sync("a.kt", &Buffer::new("package a\n\nval x = 😀li\n"));
+    peer.next();
+    lsp.complete("a.kt", Pos::new(2, 11));
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/completion");
+    assert_eq!(
+        request["params"]["position"],
+        json!({"line": 2, "character": 12})
+    );
+    let range = |line: u32, from: u32, to: u32| json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}});
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+        "isIncomplete": true,
+        "items": [
+            {"label": "listOf", "kind": 3, "sortText": "2", "detail": "(vararg elements: T)",
+             "insertTextFormat": 2, "textEdit": {"newText": "listOf($0)", "insert": range(2, 10, 12), "replace": range(2, 10, 12)}},
+            {"label": "LinkedList", "kind": 7, "sortText": "1", "filterText": "LinkedList",
+             "labelDetails": {"detail": " (java.util)"},
+             "textEdit": {"newText": "LinkedList", "range": range(2, 10, 12)},
+             "additionalTextEdits": [{"newText": "\nimport java.util.LinkedList\n", "range": range(1, 0, 0)}]},
+            {"label": "lines"},
+        ],
+    }}));
+    let events = events_until(&mut lsp, 1);
+    let [
+        Event::Completion {
+            path,
+            pos,
+            items,
+            incomplete,
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        (path.as_str(), *pos, *incomplete),
+        ("a.kt", Pos::new(2, 11), true)
+    );
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["LinkedList", "listOf", "lines"]);
+    assert_eq!(items[0].detail, "(java.util)");
+    assert_eq!(items[0].range, Some((Pos::new(2, 9), Pos::new(2, 11))));
+    assert_eq!(
+        items[0].extra,
+        [completion::TextEdit {
+            start: Pos::new(1, 0),
+            end: Pos::new(1, 0),
+            text: "\nimport java.util.LinkedList\n".to_string(),
+        }]
+    );
+    assert_eq!(items[1].expanded(), ("listOf()".to_string(), 7..7));
+    assert_eq!(items[2].range, None);
+    assert_eq!(items[2].expanded(), ("lines".to_string(), 5..5));
+}
+
+#[test]
+fn resolves_a_completion_for_its_documentation() {
+    let dir = TempDir::new("lsp-resolve");
+    let (mut lsp, mut peer) = started(&dir);
+    lsp.sync("a.kt", &Buffer::new("val x = li\n"));
+    peer.next();
+    let item = json!({"label": "listOf", "data": {"id": 7}});
+    lsp.resolve("a.kt", Pos::new(0, 10), 3, item.clone());
+    let request = peer.next();
+    assert_eq!(request["method"], "completionItem/resolve");
+    assert_eq!(request["params"], item);
+    let resolved = json!({"label": "listOf", "detail": "fun <T> listOf(): List<T>",
+        "documentation": {"kind": "markdown", "value": "Returns an empty list"}});
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": resolved}));
+    let events = events_until(&mut lsp, 1);
+    assert_eq!(
+        events,
+        [Event::Resolved {
+            path: "a.kt".to_string(),
+            pos: Pos::new(0, 10),
+            index: 3,
+            item: resolved.clone(),
+        }]
+    );
+
+    let (mut items, _) = completion::parse(&json!([item]), &[], Encoding::Utf16);
+    assert!(!items[0].resolved);
+    assert_eq!(items[0].docs(), None);
+    items[0].resolve(&resolved);
+    assert_eq!(
+        items[0].docs().unwrap(),
+        "```\nfun <T> listOf(): List<T>\n```\n\nReturns an empty list"
+    );
+    items[0].resolve(&Value::Null);
+    assert!(items[0].docs().is_some());
+
+    let (items, _) = completion::parse(
+        &json!([{"label": "x", "detail": "Int", "documentation": "The x"}]),
+        &[],
+        Encoding::Utf16,
+    );
+    assert!(items[0].resolved);
+    assert_eq!(items[0].docs().unwrap(), "The x");
+
+    let (items, _) = completion::parse(
+        &json!([{"label": "Point {…}", "detail": "Point { x$1, y$2 }: Point$0",
+            "labelDetails": {"detail": " (as ${1:Point})"}},
+            {"label": "price", "detail": "let $price: number"}]),
+        &[],
+        Encoding::Utf16,
+    );
+    assert_eq!(items[0].signature, "Point { x, y }: Point");
+    assert_eq!(items[0].detail, "(as Point)");
+    assert_eq!(items[1].signature, "let $price: number");
+}
+
+#[test]
+fn expands_snippets_choosing_the_first_place_to_type() {
+    let expand = completion::expand_snippet;
+    assert_eq!(expand("println($0)"), ("println()".to_string(), 8..8));
+    assert_eq!(
+        expand("foo(${1:bar}, ${2:baz})$0"),
+        ("foo(bar, baz)".to_string(), 4..7)
+    );
+    assert_eq!(
+        expand("if ($1) {\n\t$0\n}"),
+        ("if () {\n\t\n}".to_string(), 4..4)
+    );
+    assert_eq!(expand("${1|a,b|}"), ("a".to_string(), 0..1));
+    assert_eq!(
+        expand("${1:outer ${2:inner}}"),
+        ("outer inner".to_string(), 0..11)
+    );
+    assert_eq!(
+        expand("cost \\$5 ${TM_FILENAME}"),
+        ("cost $5 ".to_string(), 8..8)
+    );
+    assert_eq!(expand("plain"), ("plain".to_string(), 5..5));
+}

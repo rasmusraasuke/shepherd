@@ -1,3 +1,4 @@
+pub mod completion;
 pub mod install;
 #[cfg(test)]
 mod install_tests;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::editor::buffer::{Buffer, Pos};
 use crate::ui::status::Item;
+use completion::Completion;
 use install::{Installer, Method, Progress};
 pub use server::{Encoding, Message, Server};
 
@@ -165,12 +167,39 @@ pub enum Event {
         start: Pos,
         end: Pos,
     },
+    Completion {
+        path: String,
+        pos: Pos,
+        items: Vec<Completion>,
+        incomplete: bool,
+    },
+    Resolved {
+        path: String,
+        pos: Pos,
+        index: usize,
+        item: Value,
+    },
 }
 
 enum Request {
-    Hover { path: String, pos: Pos },
+    Hover {
+        path: String,
+        pos: Pos,
+    },
+    Completion {
+        path: String,
+        pos: Pos,
+    },
+    Resolve {
+        path: String,
+        pos: Pos,
+        index: usize,
+    },
     Definition,
-    Content { uri: String, range: Value },
+    Content {
+        uri: String,
+        range: Value,
+    },
 }
 
 struct Running {
@@ -401,11 +430,33 @@ impl Lsp {
         self.ask(path, pos, "textDocument/definition", Request::Definition);
     }
 
+    pub fn complete(&mut self, path: &str, pos: Pos) {
+        let request = Request::Completion {
+            path: path.to_string(),
+            pos,
+        };
+        self.ask(path, pos, "textDocument/completion", request);
+    }
+
+    pub fn resolve(&mut self, path: &str, pos: Pos, index: usize, item: Value) {
+        let Some((running, _)) = self.running(path) else {
+            return;
+        };
+        let id = running.server.request("completionItem/resolve", item);
+        let request = Request::Resolve {
+            path: path.to_string(),
+            pos,
+            index,
+        };
+        running.pending.insert(id, request);
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         let mut published = Vec::new();
         let mut locations = Vec::new();
         let mut contents = Vec::new();
+        let mut completed = Vec::new();
         if let Some((ctx, installer)) = &self.start {
             for slot in self.servers.values_mut() {
                 let Slot::Finding { found, .. } = slot else {
@@ -442,6 +493,17 @@ impl Lsp {
                             if let Some(text) = hover_text(&result["contents"]) {
                                 events.push(Event::Hover { path, pos, text });
                             }
+                        }
+                        Some(Request::Completion { path, pos }) => {
+                            completed.push((path, pos, result, encoding));
+                        }
+                        Some(Request::Resolve { path, pos, index }) => {
+                            events.push(Event::Resolved {
+                                path,
+                                pos,
+                                index,
+                                item: result,
+                            });
                         }
                         Some(Request::Definition) => match location(&result) {
                             Some((uri, range)) if !uri.starts_with("file://") => {
@@ -485,6 +547,15 @@ impl Lsp {
             } else {
                 self.diagnostics.insert(path, Arc::new(diagnostics));
             }
+        }
+        for (path, pos, result, encoding) in completed {
+            let (items, incomplete) = completion::parse(&result, &self.lines_of(&path), encoding);
+            events.push(Event::Completion {
+                path,
+                pos,
+                items,
+                incomplete,
+            });
         }
         for (language, uri, range, text, encoding) in contents {
             if let Some(path) = self.keep_source(language, uri, &text) {

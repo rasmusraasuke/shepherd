@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use tree_sitter::{InputEdit, Point};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -578,6 +580,35 @@ impl Buffer {
         found.len()
     }
 
+    pub fn apply(&mut self, edits: &[(Pos, Pos, String)], main: usize, chosen: Range<usize>) {
+        let mut order: Vec<usize> = (0..edits.len()).collect();
+        order.sort_by_key(|&index| self.clamp(edits[index].0));
+        let Some(first) = order.first().map(|&index| self.clamp(edits[index].0)) else {
+            return;
+        };
+        let (mut text, mut at, mut main_at) = (String::new(), first, None);
+        for index in order {
+            let (start, end, inserted) = &edits[index];
+            let (start, end) = (self.clamp(*start), self.clamp(*end));
+            if start < at {
+                continue;
+            }
+            text.push_str(&self.slice(at, start));
+            if index == main {
+                main_at = Some(text.len());
+            }
+            text.push_str(inserted);
+            at = end.max(start);
+        }
+        self.edit(first, at, &text);
+        let Some(main_at) = main_at else { return };
+        let pos_of = |col: usize| {
+            let inserted: String = edits[main].2.chars().take(col).collect();
+            end_of(first, &format!("{}{inserted}", &text[..main_at]))
+        };
+        self.select(pos_of(chosen.start), pos_of(chosen.end));
+    }
+
     pub fn replace_lines(&mut self, range: std::ops::Range<usize>, with: &[String]) {
         let (start, end, text) = if range.end < self.lines.len() {
             (
@@ -925,5 +956,21 @@ mod tests {
         assert_eq!(shown(&buffer), "x|");
         buffer.undo();
         assert_eq!(buffer.text(), "zero\none\ntwo");
+    }
+
+    #[test]
+    fn applies_several_edits_as_one_and_places_the_cursor_in_the_main_one() {
+        let mut buffer = buffer("package a\n\nval x = li|\n");
+        let edits = [
+            (Pos::new(2, 8), Pos::new(2, 10), "listOf(a)".to_string()),
+            (Pos::new(1, 0), Pos::new(1, 0), "import b.c\n".to_string()),
+        ];
+        buffer.apply(&edits, 0, 7..8);
+        assert_eq!(
+            shown(&buffer),
+            "package a\nimport b.c\n\nval x = listOf(^a|)\n"
+        );
+        buffer.undo();
+        assert_eq!(shown(&buffer), "package a\n\nval x = li|\n");
     }
 }

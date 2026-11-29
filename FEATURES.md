@@ -143,6 +143,19 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   cache, are fetched from the language server and open read only too, with hover and go to
   definition still working inside them. Files git ignores, such as those in `node_modules`,
   are not marked as changed.
+- **Completion.** Typing a name, or a `.`, opens a list of what the language server
+  suggests under the cursor, and Ctrl+Space opens it anywhere. The list narrows as typing
+  goes on, putting what starts with the typed text first, then what contains its letters in
+  order, and asks the server again when it said its list was not complete. Up and Down
+  choose, Enter or Tab or a click puts the choice in, Esc closes the list. What the server
+  adds with it, such as an import at the top of the file, goes in too, and one undo takes it
+  all back. The cursor lands where the server wants typing to go on, for example between
+  the parentheses of a function, with its first placeholder selected. The list is as wide as
+  its names, with the names lined up under the typed text, and opens above the line when
+  there is no room below. Beside the list, on whichever side has room, or under it on a
+  narrow window, the chosen suggestion shows its full signature and documentation in a
+  wide panel up to 520 points tall that scrolls when it is longer; it is asked from the
+  server only for the suggestion chosen.
 
 | Key                           | Action                                  |
 |-------------------------------|-----------------------------------------|
@@ -154,6 +167,7 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
 | Cmd+F                         | Find and replace                        |
 | Cmd+Shift+B                   | Annotate with Git Blame                 |
 | Cmd+B / Cmd+click             | Go to the definition                    |
+| Ctrl+Space                    | Complete the code at the cursor         |
 | Shift Shift / Cmd+Shift+F     | Search in files                         |
 | Ctrl Ctrl                     | Quick chat with an agent                |
 | Cmd+S                         | Save now                                |
