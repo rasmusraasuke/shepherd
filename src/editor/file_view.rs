@@ -12,7 +12,8 @@ use crate::editor::image_view::{ImageView, Source};
 use crate::git::{Commit, Hunk, Repo};
 use crate::lsp::install::Installer;
 use crate::lsp::{Event, Lsp};
-use crate::panels::search::Reveal;
+use crate::panels::search::{FileFound, Reveal};
+use crate::panels::usages::Usages;
 use crate::review::line_diff;
 use crate::ui::icons::FileType;
 
@@ -29,6 +30,7 @@ pub struct OpenFiles {
     commit_to_open: Option<String>,
     lsp: Lsp,
     reveal: Option<Reveal>,
+    usages: Option<(String, Usages)>,
 }
 
 pub struct Selection {
@@ -67,6 +69,7 @@ impl OpenFiles {
             last_active: None,
             commit_to_open: None,
             reveal: None,
+            usages: None,
         }
     }
 
@@ -97,6 +100,27 @@ impl OpenFiles {
 
     pub fn take_reveal(&mut self) -> Option<Reveal> {
         self.reveal.take()
+    }
+
+    pub fn take_usages(&mut self, path: &str) -> Option<Usages> {
+        self.usages
+            .take_if(|(asked_in, _)| asked_in == path)
+            .map(|(_, usages)| usages)
+    }
+
+    fn found_usages(&mut self, path: String, name: String, found: Vec<FileFound>) {
+        match found.as_slice() {
+            [file] if file.found.len() == 1 => {
+                let found = &file.found[0];
+                self.reveal = Some(Reveal {
+                    path: file.path.clone(),
+                    start: Pos::new(found.line, found.cols.start),
+                    end: Pos::new(found.line, found.cols.start),
+                    focus: true,
+                });
+            }
+            _ => self.usages = Some((path, Usages::new(name, found))),
+        }
     }
 
     pub fn poll_language_servers(&mut self) {
@@ -133,6 +157,7 @@ impl OpenFiles {
                         file.editor.set_resolved(pos, index, &item);
                     }
                 }
+                Event::Usages { path, name, found } => self.found_usages(path, name, found),
                 Event::Definition { path, start, .. } => {
                     self.reveal = Some(Reveal {
                         path,
@@ -151,6 +176,9 @@ impl OpenFiles {
             }
             if let Some(pos) = file.editor.take_definition_request() {
                 self.lsp.definition(path, pos);
+            }
+            if let Some(pos) = file.editor.take_usages_request() {
+                self.lsp.usages(path, pos);
             }
             if let Some(pos) = file.editor.take_completion_request() {
                 self.lsp.complete(path, pos);

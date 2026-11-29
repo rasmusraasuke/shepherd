@@ -28,6 +28,7 @@ use crate::panels::projects::Projects;
 use crate::panels::quick_chat::QuickChat;
 use crate::panels::quick_open::QuickOpen;
 use crate::panels::search::{ProjectSearch, Reveal};
+use crate::panels::usages::Usages;
 use crate::review::{self, Review};
 use crate::settings::Settings;
 use crate::terminal::{Prompt, Terminals};
@@ -59,6 +60,7 @@ pub struct App {
     models: HashMap<Agent, Vec<Model>>,
     loading_models: Option<std::sync::mpsc::Receiver<HashMap<Agent, Vec<Model>>>>,
     search_in: Option<u64>,
+    usages: Option<(u64, Usages)>,
     double_shift: DoubleTap,
     double_ctrl: DoubleTap,
     show_keys: bool,
@@ -121,6 +123,7 @@ enum Action {
         text: String,
     },
     Search(u64),
+    Usages(usize, Usages),
     Reveal(Reveal),
     Move {
         from: usize,
@@ -276,6 +279,7 @@ impl App {
             build: update::Build::watch(),
             checks: github::Checks::new(repo.origin().as_deref().and_then(github::repository)),
             search_in: None,
+            usages: None,
             double_shift: DoubleTap::shift(),
             double_ctrl: DoubleTap::ctrl(),
             show_keys: false,
@@ -497,6 +501,9 @@ impl App {
                 self.search_in = Some(window_id);
                 let selected = self.content.open_files.selected_text();
                 self.content.search.start_with(selected);
+            }
+            Action::Usages(window, usages) => {
+                self.usages = Some((self.workspace.windows[window].id, usages));
             }
             Action::Move { from, tile, to } => self.workspace.move_tab(from, tile, to),
             Action::Drop(Drag { from, tile, point }) => {

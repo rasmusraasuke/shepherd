@@ -3,6 +3,8 @@ use std::io::{BufReader, PipeWriter};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::editor::highlight::Highlighter;
+use crate::panels::search::{FileFound, Found};
 use crate::testing::TempDir;
 
 pub struct Peer {
@@ -296,6 +298,81 @@ fn goes_to_a_definition_in_another_file() {
             path: "src/B.kt".to_string(),
             start: Pos::new(0, 7),
             end: Pos::new(0, 8),
+        }]
+    );
+}
+
+#[test]
+fn finds_the_usages_of_a_name_by_file_and_line() {
+    let dir = TempDir::new("lsp-usages");
+    dir.write("src/B.kt", "class B\nval b = \"😀\" to B()\nval c = B()\n");
+    let (mut lsp, mut peer) = started(&dir);
+    lsp.sync("a.kt", &Buffer::new("val b = B()\n"));
+    peer.next();
+    lsp.usages("a.kt", Pos::new(0, 9));
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/references");
+    assert_eq!(request["params"]["position"]["character"], 9);
+    assert_eq!(request["params"]["context"]["includeDeclaration"], false);
+    let range = |line: u32, from: u32, to: u32| json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}});
+    let other = uri(&dir.path().join("src/B.kt"));
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": [
+        {"uri": other, "range": range(2, 8, 9)},
+        {"uri": uri(&dir.path().join("a.kt")), "range": range(0, 8, 9)},
+        {"uri": other, "range": range(1, 16, 17)},
+        {"uri": "jar:///libs/b.jar!/B.kt", "range": range(0, 0, 1)},
+    ]}));
+    let found = |line, cols, text: &str| Found {
+        line,
+        cols,
+        text: text.to_string(),
+        spans: Highlighter::spans_of(Path::new("B.kt"), &[text.to_string()]).remove(0),
+    };
+    assert_eq!(found(0, 0..1, "val b = B()").spans[0], (0..3, "keyword"));
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [Event::Usages {
+            path: "a.kt".to_string(),
+            name: "B".to_string(),
+            found: vec![
+                FileFound {
+                    path: "a.kt".to_string(),
+                    found: vec![found(0, 8..9, "val b = B()")],
+                },
+                FileFound {
+                    path: "src/B.kt".to_string(),
+                    found: vec![
+                        found(1, 15..16, "val b = \"😀\" to B()"),
+                        found(2, 8..9, "val c = B()"),
+                    ],
+                },
+            ],
+        }]
+    );
+}
+
+#[test]
+fn finds_the_usages_when_going_to_the_definition_from_it() {
+    let dir = TempDir::new("lsp-declaration");
+    let (mut lsp, mut peer) = started(&dir);
+    lsp.sync("a.kt", &Buffer::new("fun run() = 1\n"));
+    peer.next();
+    lsp.definition("a.kt", Pos::new(0, 7));
+    let request = peer.next();
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": [{
+        "uri": uri(&dir.path().join("a.kt")),
+        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}},
+    }]}));
+    let usages = next_while_polling(&mut lsp, &mut peer);
+    assert_eq!(usages["method"], "textDocument/references");
+    assert_eq!(usages["params"]["position"]["character"], 7);
+    peer.send(json!({"jsonrpc": "2.0", "id": usages["id"], "result": []}));
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [Event::Usages {
+            path: "a.kt".to_string(),
+            name: "run".to_string(),
+            found: Vec::new(),
         }]
     );
 }

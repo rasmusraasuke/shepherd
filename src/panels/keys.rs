@@ -28,6 +28,7 @@ const SECTIONS: [(&str, &[(&str, &str)]); 4] = [
             ("Show the changes of the line", "⌘⇧R"),
             ("Annotate with Git Blame", "⌘⇧B"),
             ("Go to the definition", "⌘B  ⌘Click"),
+            ("Find the usages", "⌥F7"),
             ("Complete the code", "⌃Space"),
         ],
     ),

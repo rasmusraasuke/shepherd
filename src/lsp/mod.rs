@@ -7,7 +7,7 @@ mod server;
 pub mod tests;
 mod transport;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -15,7 +15,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use eframe::egui;
 use serde_json::{Value, json};
 
-use crate::editor::buffer::{Buffer, Pos};
+use crate::editor::buffer::{Buffer, Pos, name_at};
+use crate::editor::highlight::Highlighter;
+use crate::panels::search::{FileFound, Found};
 use crate::ui::status::Item;
 use completion::Completion;
 use install::{Installer, Method, Progress};
@@ -167,6 +169,11 @@ pub enum Event {
         start: Pos,
         end: Pos,
     },
+    Usages {
+        path: String,
+        name: String,
+        found: Vec<FileFound>,
+    },
     Completion {
         path: String,
         pos: Pos,
@@ -195,7 +202,14 @@ enum Request {
         pos: Pos,
         index: usize,
     },
-    Definition,
+    Definition {
+        path: String,
+        pos: Pos,
+    },
+    Usages {
+        path: String,
+        name: String,
+    },
     Content {
         uri: String,
         range: Value,
@@ -406,16 +420,9 @@ impl Lsp {
     }
 
     fn ask(&mut self, path: &str, pos: Pos, method: &str, request: Request) {
-        let Some((running, document)) = self.running(path) else {
-            return;
-        };
-        let position = to_lsp(&document.lines, pos, running.server.encoding);
-        let uri = document.uri.clone();
-        let id = running.server.request(
-            method,
-            json!({"textDocument": {"uri": uri}, "position": position}),
-        );
-        running.pending.insert(id, request);
+        if let Some((running, document)) = self.running(path) {
+            ask_at(running, document, pos, method, json!({}), request);
+        }
     }
 
     pub fn hover(&mut self, path: &str, pos: Pos) {
@@ -427,7 +434,17 @@ impl Lsp {
     }
 
     pub fn definition(&mut self, path: &str, pos: Pos) {
-        self.ask(path, pos, "textDocument/definition", Request::Definition);
+        let request = Request::Definition {
+            path: path.to_string(),
+            pos,
+        };
+        self.ask(path, pos, "textDocument/definition", request);
+    }
+
+    pub fn usages(&mut self, path: &str, pos: Pos) {
+        if let Some((running, document)) = self.running(path) {
+            ask_usages(running, document, path, pos);
+        }
     }
 
     pub fn complete(&mut self, path: &str, pos: Pos) {
@@ -457,6 +474,7 @@ impl Lsp {
         let mut locations = Vec::new();
         let mut contents = Vec::new();
         let mut completed = Vec::new();
+        let mut usages = Vec::new();
         if let Some((ctx, installer)) = &self.start {
             for slot in self.servers.values_mut() {
                 let Slot::Finding { found, .. } = slot else {
@@ -505,7 +523,14 @@ impl Lsp {
                                 item: result,
                             });
                         }
-                        Some(Request::Definition) => match location(&result) {
+                        Some(Request::Definition { path, pos }) => match location(&result) {
+                            Some((uri, range))
+                                if self.documents.get(&path).is_some_and(|document| {
+                                    declares(document, &uri, &range, pos, encoding)
+                                }) =>
+                            {
+                                ask_usages(running, &self.documents[&path], &path, pos);
+                            }
                             Some((uri, range)) if !uri.starts_with("file://") => {
                                 let id = running
                                     .server
@@ -515,6 +540,9 @@ impl Lsp {
                             Some(location) => locations.push((location, encoding)),
                             None => {}
                         },
+                        Some(Request::Usages { path, name }) => {
+                            usages.push((path, name, result, encoding));
+                        }
                         Some(Request::Content { uri, range }) => {
                             if let Some(text) = result["text"].as_str() {
                                 contents.push((*language, uri, range, text.to_string(), encoding));
@@ -557,6 +585,10 @@ impl Lsp {
                 incomplete,
             });
         }
+        for (path, name, result, encoding) in usages {
+            let found = self.found(&result, encoding);
+            events.push(Event::Usages { path, name, found });
+        }
         for (language, uri, range, text, encoding) in contents {
             if let Some(path) = self.keep_source(language, uri, &text) {
                 events.push(self.definition_event(path, &range, encoding));
@@ -577,6 +609,44 @@ impl Lsp {
             end: from_lsp(&lines, &range["end"], encoding),
             path,
         }
+    }
+
+    fn found(&self, result: &Value, encoding: Encoding) -> Vec<FileFound> {
+        let mut files: BTreeMap<String, (Vec<String>, Vec<Found>)> = BTreeMap::new();
+        for location in result.as_array().into_iter().flatten() {
+            let Some(path) = location["uri"].as_str().and_then(|uri| self.relative(uri)) else {
+                continue;
+            };
+            let (lines, found) = files
+                .entry(path)
+                .or_insert_with_key(|path| (self.lines_of(path), Vec::new()));
+            let start = from_lsp(lines, &location["range"]["start"], encoding);
+            let end = from_lsp(lines, &location["range"]["end"], encoding);
+            let text = lines.get(start.line).cloned().unwrap_or_default();
+            let end = if end.line == start.line {
+                end.col
+            } else {
+                text.chars().count()
+            };
+            found.push(Found {
+                line: start.line,
+                cols: start.col..end.max(start.col),
+                text,
+                spans: Vec::new(),
+            });
+        }
+        files
+            .into_iter()
+            .map(|(path, (lines, mut found))| {
+                found.sort_by_key(|found| (found.line, found.cols.start));
+                found.dedup();
+                let spans = Highlighter::spans_of(Path::new(&path), &lines);
+                for found in &mut found {
+                    found.spans = spans.get(found.line).cloned().unwrap_or_default();
+                }
+                FileFound { path, found }
+            })
+            .collect()
     }
 
     fn keep_source(&mut self, language: &'static str, uri: String, text: &str) -> Option<String> {
@@ -696,6 +766,43 @@ impl Lsp {
                 .unwrap_or_default(),
         }
     }
+}
+
+fn ask_at(
+    running: &mut Running,
+    document: &Document,
+    pos: Pos,
+    method: &str,
+    mut params: Value,
+    request: Request,
+) {
+    params["textDocument"] = json!({"uri": document.uri});
+    params["position"] = to_lsp(&document.lines, pos, running.server.encoding);
+    let id = running.server.request(method, params);
+    running.pending.insert(id, request);
+}
+
+fn ask_usages(running: &mut Running, document: &Document, path: &str, pos: Pos) {
+    let line = document.lines.get(pos.line).map_or("", String::as_str);
+    let request = Request::Usages {
+        path: path.to_string(),
+        name: name_at(line, pos.col),
+    };
+    let params = json!({"context": {"includeDeclaration": false}});
+    ask_at(
+        running,
+        document,
+        pos,
+        "textDocument/references",
+        params,
+        request,
+    );
+}
+
+fn declares(document: &Document, uri: &str, range: &Value, pos: Pos, encoding: Encoding) -> bool {
+    let start = from_lsp(&document.lines, &range["start"], encoding);
+    let end = from_lsp(&document.lines, &range["end"], encoding);
+    document.uri == uri && start <= pos && pos <= end
 }
 
 fn find(language: &'static Language, installer: &Installer, ctx: &egui::Context) -> Slot {

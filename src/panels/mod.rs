@@ -7,3 +7,4 @@ pub mod projects;
 pub mod quick_chat;
 pub mod quick_open;
 pub mod search;
+pub mod usages;

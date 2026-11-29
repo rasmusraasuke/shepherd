@@ -7,6 +7,7 @@ use super::workspace::{Tab, Window};
 use super::{Action, App, Drag};
 use crate::panels::quick_chat::{self, QuickChat};
 use crate::panels::quick_open::{Outcome, QuickOpen};
+use crate::panels::search::Reveal;
 
 const DEFAULT_WINDOW_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 
@@ -237,14 +238,25 @@ impl App {
 
         if self.search_in == Some(window_id) {
             let content = &mut self.content;
-            let (reveal, closed) = content.search.show(&ctx, &content.root, &content.files);
-            if let Some(reveal) = reveal {
-                self.action = Some(Action::Reveal(reveal));
-            }
-            if closed {
+            let shown = content.search.show(&ctx, &content.root, &content.files);
+            if self.reveal_found(shown) {
                 self.search_in = None;
             }
         }
+
+        if let Some((_, usages)) = self.usages.as_mut().filter(|(id, _)| *id == window_id) {
+            let shown = usages.show(&ctx);
+            if self.reveal_found(shown) {
+                self.usages = None;
+            }
+        }
+    }
+
+    fn reveal_found(&mut self, (reveal, closed): (Option<Reveal>, bool)) -> bool {
+        if let Some(reveal) = reveal {
+            self.action = Some(Action::Reveal(reveal));
+        }
+        closed
     }
 
     pub(super) fn focus(&self, window: usize, ctx: &egui::Context) {

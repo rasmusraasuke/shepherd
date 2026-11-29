@@ -156,6 +156,11 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   narrow window, the chosen suggestion shows its full signature and documentation in a
   wide panel up to 520 points tall that scrolls when it is longer; it is asked from the
   server only for the suggestion chosen.
+- **Find usages.** Alt+F7 asks the language server where the name under the cursor is
+  used, and so does going to the definition from the definition itself, as in IntelliJ. A
+  single usage opens at once; more open a list titled with the name, grouped by file and
+  sorted by line with their code highlighted, which is stepped through and opened like the
+  results of a search in files.
 
 | Key                           | Action                                  |
 |-------------------------------|-----------------------------------------|
@@ -168,6 +173,7 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
 | Cmd+Shift+B                   | Annotate with Git Blame                 |
 | Cmd+B / Cmd+click             | Go to the definition                    |
 | Ctrl+Space                    | Complete the code at the cursor         |
+| Alt+F7                        | Find the usages                         |
 | Shift Shift / Cmd+Shift+F     | Search in files                         |
 | Ctrl Ctrl                     | Quick chat with an agent                |
 | Cmd+S                         | Save now                                |

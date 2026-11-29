@@ -76,6 +76,9 @@ impl egui_tiles::Behavior<Tab> for TabBehavior<'_> {
                         line,
                     });
                 }
+                if let Some(usages) = self.content.open_files.take_usages(path) {
+                    *self.action = Some(Action::Usages(self.window, usages));
+                }
             }
             Tab::Terminal(id) => self.content.terminals.ui(ui, *id),
             Tab::Agent {

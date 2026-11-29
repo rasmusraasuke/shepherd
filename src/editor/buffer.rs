@@ -100,6 +100,35 @@ pub fn find_in_line(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
+pub fn word_at(line: &str, col: usize) -> std::ops::Range<usize> {
+    let line: Vec<char> = line.chars().collect();
+    let Some(at) = line.get(col).or(line.last()).map(|c| kind(*c)) else {
+        return 0..0;
+    };
+    let col = col.min(line.len() - 1);
+    let start = line[..col]
+        .iter()
+        .rposition(|c| kind(*c) != at)
+        .map_or(0, |index| index + 1);
+    let end = line[col..]
+        .iter()
+        .position(|c| kind(*c) != at)
+        .map_or(line.len(), |index| col + index);
+    start..end
+}
+
+pub fn name_at(line: &str, col: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let on_word = |col: usize| chars.get(col).is_some_and(|c| kind(*c) == CharKind::Word);
+    match [col, col.wrapping_sub(1)]
+        .into_iter()
+        .find(|col| on_word(*col))
+    {
+        Some(col) => chars[word_at(line, col)].iter().collect(),
+        None => String::new(),
+    }
+}
+
 fn indent_of(line: &str) -> usize {
     line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
 }
@@ -371,20 +400,10 @@ impl Buffer {
 
     pub fn select_word(&mut self, pos: Pos) {
         let pos = self.clamp(pos);
-        let line: Vec<char> = self.lines[pos.line].chars().collect();
-        let Some(at) = line.get(pos.col).or(line.last()).map(|c| kind(*c)) else {
-            return;
-        };
-        let col = pos.col.min(line.len() - 1);
-        let start = line[..col]
-            .iter()
-            .rposition(|c| kind(*c) != at)
-            .map_or(0, |index| index + 1);
-        let end = line[col..]
-            .iter()
-            .position(|c| kind(*c) != at)
-            .map_or(line.len(), |index| col + index);
-        self.select(Pos::new(pos.line, start), Pos::new(pos.line, end));
+        let cols = word_at(&self.lines[pos.line], pos.col);
+        if !cols.is_empty() {
+            self.select(Pos::new(pos.line, cols.start), Pos::new(pos.line, cols.end));
+        }
     }
 
     pub fn select_line(&mut self, line: usize) {
@@ -796,6 +815,10 @@ mod tests {
         assert_eq!(buffer.selected_text().unwrap(), ")");
         buffer.select_line(0);
         assert_eq!(buffer.selected_text().unwrap(), "foo.bar_baz(1)\n");
+        assert_eq!(name_at("foo.bar_baz(1)", 6), "bar_baz");
+        assert_eq!(name_at("foo.bar_baz(1)", 11), "bar_baz");
+        assert_eq!(name_at("foo.bar_baz(1)", 0), "foo");
+        assert_eq!(name_at("a + b", 2), "");
         buffer.select_line(1);
         assert_eq!(buffer.selected_text().unwrap(), "next");
         buffer.select_all();

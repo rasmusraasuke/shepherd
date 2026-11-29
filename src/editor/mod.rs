@@ -46,6 +46,7 @@ pub struct Editor {
     diagnostics: Arc<Vec<Diagnostic>>,
     hover: Option<Hover>,
     definition: Option<Pos>,
+    usages: Option<Pos>,
     completions: Option<Completions>,
     completion_request: Option<Pos>,
 }
@@ -608,6 +609,10 @@ impl Editor {
         self.definition.take()
     }
 
+    pub fn take_usages_request(&mut self) -> Option<Pos> {
+        self.usages.take()
+    }
+
     pub fn take_completion_request(&mut self) -> Option<Pos> {
         self.completion_request.take()
     }
@@ -1135,6 +1140,9 @@ impl Editor {
             if self.navigable {
                 if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
                     self.definition = Some(buffer.cursor());
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F7)) {
+                    self.usages = Some(buffer.cursor());
                 }
                 self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
             }

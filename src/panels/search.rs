@@ -10,6 +10,7 @@ use eframe::egui::{self, Align2, EventFilter, Key, Modifiers, Sense, TextStyle, 
 
 use crate::editor::buffer::{Pos, find_in_line};
 use crate::editor::file_view;
+use crate::editor::highlight::{self, Spans};
 
 const MAX_FOUND: usize = 2000;
 
@@ -26,6 +27,7 @@ pub struct Found {
     pub line: usize,
     pub cols: Range<usize>,
     pub text: String,
+    pub spans: Spans,
 }
 
 pub fn search(root: &Path, files: &[String], query: &str, cancel: &AtomicBool) -> Results {
@@ -48,6 +50,7 @@ pub fn search(root: &Path, files: &[String], query: &str, cancel: &AtomicBool) -
                         line,
                         cols,
                         text: text.to_string(),
+                        spans: Spans::new(),
                     })
             })
             .collect();
@@ -81,50 +84,29 @@ enum Row {
 }
 
 #[derive(Default)]
-pub struct ProjectSearch {
-    query: String,
-    stale: bool,
+pub struct FoundList {
     results: Results,
     rows: Vec<Row>,
     selected: Option<usize>,
     scroll_to_selected: bool,
-    running: Option<(Receiver<Results>, Arc<AtomicBool>)>,
 }
 
-impl ProjectSearch {
-    pub fn start_with(&mut self, query: Option<String>) {
-        if let Some(query) = query {
-            self.query = query;
-            self.stale = true;
-        }
+impl FoundList {
+    pub fn new(files: Vec<FileFound>) -> Self {
+        let mut list = Self::default();
+        list.set_results((files, false));
+        list
     }
 
-    pub fn files_changed(&mut self) {
-        self.stale |= !self.query.is_empty();
+    pub fn count(&self) -> usize {
+        self.results.0.iter().map(|file| file.found.len()).sum()
     }
 
-    fn start(&mut self, root: &Path, files: &[String], ctx: &egui::Context) {
-        if let Some((_, cancel)) = self.running.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        if self.query.is_empty() {
-            self.set_results((Vec::new(), false));
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (root, files, query, stop, ctx) = (
-            PathBuf::from(root),
-            files.to_vec(),
-            self.query.clone(),
-            cancel.clone(),
-            ctx.clone(),
-        );
-        thread::spawn(move || {
-            let _ = sender.send(search(&root, &files, &query, &stop));
-            ctx.request_repaint();
-        });
-        self.running = Some((receiver, cancel));
+    pub fn status(&self, found: &str) -> String {
+        let more = if self.results.1 { "+" } else { "" };
+        let files = self.results.0.len();
+        let plural = if files == 1 { "" } else { "s" };
+        format!("{}{more} {found} in {files} file{plural}", self.count())
     }
 
     fn set_results(&mut self, results: Results) {
@@ -185,41 +167,7 @@ impl ProjectSearch {
         })
     }
 
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        root: &Path,
-        files: &[String],
-    ) -> (Option<Reveal>, bool) {
-        let id = egui::Id::unique("project search");
-        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, [0.0, 60.0]);
-        let modal = egui::Modal::new(id).area(area).show(ctx, |ui| {
-            let size = ctx.content_rect().size();
-            ui.set_width(760.0_f32.min(size.x - 40.0));
-            self.ui(ui, root, files, 440.0_f32.min(size.y - 180.0))
-        });
-        let closed =
-            modal.should_close() || modal.inner.as_ref().is_some_and(|reveal| reveal.focus);
-        (modal.inner, closed)
-    }
-
-    fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        root: &Path,
-        files: &[String],
-        max_height: f32,
-    ) -> Option<Reveal> {
-        if let Some(results) = self
-            .running
-            .as_ref()
-            .and_then(|(receiver, _)| receiver.try_recv().ok())
-        {
-            self.running = None;
-            self.set_results(results);
-        }
-
-        let id = egui::Id::unique("project search query");
+    pub fn keys(&mut self, ui: &mut egui::Ui) -> Option<Reveal> {
         let mut reveal = None;
         for (key, forward) in [(Key::ArrowDown, true), (Key::ArrowUp, false)] {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
@@ -227,46 +175,20 @@ impl ProjectSearch {
                 reveal = self.reveal(false);
             }
         }
-        let entered = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        let filter = EventFilter {
-            vertical_arrows: true,
-            ..Default::default()
-        };
-        let text_edit = egui::TextEdit::singleline(&mut self.query)
-            .id(id)
-            .event_filter(filter)
-            .hint_text("Search in files");
-        let query = ui.add(text_edit.desired_width(f32::INFINITY));
-        query.request_focus();
-        if query.changed() {
-            self.selected = None;
-        }
-        if query.changed() || std::mem::take(&mut self.stale) {
-            self.start(root, files, ui.ctx());
-        }
-        if entered {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             if self.selected.is_none() {
                 self.step(true);
             }
             reveal = self.reveal(true);
         }
-        if self.query.is_empty() {
-            return reveal;
-        }
-        let status = match &self.results {
-            _ if self.running.is_some() => "Searching…".to_string(),
-            (results, cut_short) => {
-                let count: usize = results.iter().map(|file| file.found.len()).sum();
-                let more = if *cut_short { "+" } else { "" };
-                format!("{count}{more} found in {} files", results.len())
-            }
-        };
-        ui.weak(status);
+        reveal
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, max_height: f32) -> Option<Reveal> {
         if self.rows.is_empty() {
-            return reveal;
+            return None;
         }
         ui.separator();
-
         let results = &self.results.0;
         let font = TextStyle::Monospace.resolve(ui.style());
         let row_height = ui.text_style_height(&TextStyle::Body) + 6.0;
@@ -349,11 +271,126 @@ impl ProjectSearch {
                     }
                 }
             });
-        if let Some(row) = clicked {
-            self.selected = Some(row);
-            reveal = self.reveal(true);
+        let row = clicked?;
+        self.selected = Some(row);
+        self.reveal(true)
+    }
+}
+
+pub fn modal(
+    ctx: &egui::Context,
+    name: &str,
+    ui: impl FnOnce(&mut egui::Ui, f32) -> Option<Reveal>,
+) -> (Option<Reveal>, bool) {
+    let id = egui::Id::unique(name);
+    let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, [0.0, 60.0]);
+    let modal = egui::Modal::new(id).area(area).show(ctx, |inner| {
+        let size = ctx.content_rect().size();
+        inner.set_width(760.0_f32.min(size.x - 40.0));
+        ui(inner, 440.0_f32.min(size.y - 180.0))
+    });
+    let closed = modal.should_close() || modal.inner.as_ref().is_some_and(|reveal| reveal.focus);
+    (modal.inner, closed)
+}
+
+#[derive(Default)]
+pub struct ProjectSearch {
+    query: String,
+    stale: bool,
+    list: FoundList,
+    running: Option<(Receiver<Results>, Arc<AtomicBool>)>,
+}
+
+impl ProjectSearch {
+    pub fn start_with(&mut self, query: Option<String>) {
+        if let Some(query) = query {
+            self.query = query;
+            self.stale = true;
         }
-        reveal
+    }
+
+    pub fn files_changed(&mut self) {
+        self.stale |= !self.query.is_empty();
+    }
+
+    fn start(&mut self, root: &Path, files: &[String], ctx: &egui::Context) {
+        if let Some((_, cancel)) = self.running.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if self.query.is_empty() {
+            self.list.set_results((Vec::new(), false));
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (root, files, query, stop, ctx) = (
+            PathBuf::from(root),
+            files.to_vec(),
+            self.query.clone(),
+            cancel.clone(),
+            ctx.clone(),
+        );
+        thread::spawn(move || {
+            let _ = sender.send(search(&root, &files, &query, &stop));
+            ctx.request_repaint();
+        });
+        self.running = Some((receiver, cancel));
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        files: &[String],
+    ) -> (Option<Reveal>, bool) {
+        modal(ctx, "project search", |ui, max_height| {
+            self.ui(ui, root, files, max_height)
+        })
+    }
+
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Path,
+        files: &[String],
+        max_height: f32,
+    ) -> Option<Reveal> {
+        if let Some(results) = self
+            .running
+            .as_ref()
+            .and_then(|(receiver, _)| receiver.try_recv().ok())
+        {
+            self.running = None;
+            self.list.set_results(results);
+        }
+
+        let id = egui::Id::unique("project search query");
+        let keyed = self.list.keys(ui);
+        let filter = EventFilter {
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        let text_edit = egui::TextEdit::singleline(&mut self.query)
+            .id(id)
+            .event_filter(filter)
+            .hint_text("Search in files");
+        let query = ui.add(text_edit.desired_width(f32::INFINITY));
+        query.request_focus();
+        if query.changed() {
+            self.list.selected = None;
+        }
+        if query.changed() || std::mem::take(&mut self.stale) {
+            self.start(root, files, ui.ctx());
+        }
+        if self.query.is_empty() {
+            return keyed;
+        }
+        if self.running.is_some() {
+            ui.weak("Searching…");
+        } else {
+            ui.weak(self.list.status("found"));
+        }
+        self.list.ui(ui, max_height).or(keyed)
     }
 }
 
@@ -363,32 +400,44 @@ fn found_line(
     font: &egui::FontId,
     visuals: &egui::Visuals,
 ) -> LayoutJob {
-    let indent = found
-        .text
+    let text = &found.text;
+    let byte = |col: usize| {
+        text.char_indices()
+            .nth(col)
+            .map_or(text.len(), |(at, _)| at)
+    };
+    let indent = text
         .chars()
         .take_while(|c| c.is_whitespace())
         .count()
         .min(found.cols.start);
-    let chars: Vec<char> = found.text.chars().collect();
-    let part = |range: Range<usize>| chars[range].iter().collect::<String>();
-    let format = |color| TextFormat::simple(font.clone(), color);
+    let start = byte(indent);
+    let shift = |range: &Range<usize>| range.start.max(start) - start..range.end.max(start) - start;
+    let spans: Spans = found
+        .spans
+        .iter()
+        .map(|(range, name)| (shift(range), *name))
+        .collect();
+    let marked = shift(&(byte(found.cols.start)..byte(found.cols.end)));
+    let line = highlight::layout_job(
+        &text[start..],
+        &spans,
+        &[marked],
+        visuals.warn_fg_color.gamma_multiply(0.35),
+        font,
+        visuals.text_color(),
+        visuals.dark_mode,
+    );
     let mut job = LayoutJob::default();
-    job.append(number, 0.0, format(visuals.weak_text_color()));
     job.append(
-        &part(indent..found.cols.start),
+        number,
         0.0,
-        format(visuals.text_color()),
+        TextFormat::simple(font.clone(), visuals.weak_text_color()),
     );
-    let marked = TextFormat {
-        background: visuals.warn_fg_color.gamma_multiply(0.35),
-        ..format(visuals.strong_text_color())
-    };
-    job.append(&part(found.cols.clone()), 0.0, marked);
-    job.append(
-        &part(found.cols.end..chars.len()),
-        0.0,
-        format(visuals.text_color()),
-    );
+    for section in &line.sections {
+        let range = section.byte_range.start.0..section.byte_range.end.0;
+        job.append(&line.text[range], 0.0, section.format.clone());
+    }
     job
 }
 
@@ -451,7 +500,7 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    fn chosen(search: &ProjectSearch) -> Option<(String, usize, usize)> {
+    fn chosen(search: &FoundList) -> Option<(String, usize, usize)> {
         search.selected.and_then(|row| search.place(row))
     }
 
@@ -459,7 +508,7 @@ mod tests {
     fn steps_through_the_places_found_over_the_names_of_the_files() {
         let dir = TempDir::new("search-step");
         let files = files(&dir, &[("a", b"x\nx"), ("b", b"x")]);
-        let mut search = ProjectSearch::default();
+        let mut search = FoundList::default();
         search.set_results(search_for(&dir, &files, "x"));
         search.step(false);
         assert_eq!(chosen(&search), Some(("a".to_string(), 0, 0)));
@@ -497,6 +546,7 @@ mod tests {
             line: 4,
             cols: 8..12,
             text: "\t   õun main()".to_string(),
+            spans: vec![(4..8, "keyword")],
         };
         let job = found_line(
             "    5  ",
@@ -509,6 +559,14 @@ mod tests {
             .iter()
             .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
             .collect();
-        assert_eq!(parts, ["    5  ", "õun ", "main", "()"]);
+        assert_eq!(parts, ["    5  ", "õun", " ", "main", "()"]);
+        assert_eq!(
+            Some(job.sections[1].format.color),
+            highlight::color("keyword", true)
+        );
+        assert_ne!(
+            job.sections[3].format.background,
+            egui::Color32::TRANSPARENT
+        );
     }
 }

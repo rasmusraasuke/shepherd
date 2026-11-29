@@ -926,7 +926,7 @@ fn searches_the_project_and_opens_a_place_found() {
             .as_deref(),
         Some("Readme")
     );
-    wait_for(&mut harness, "1 found in 1 files");
+    wait_for(&mut harness, "1 found in 1 file");
 
     let search_for = |harness: &mut Harness<'_, App>, query: &str, expected: &str| {
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -934,7 +934,7 @@ fn searches_the_project_and_opens_a_place_found() {
         wait_for(harness, expected);
     };
     search_for(&mut harness, "HELLO", "0 found in 0 files");
-    search_for(&mut harness, "hello", "1 found in 1 files");
+    search_for(&mut harness, "hello", "1 found in 1 file");
     harness.key_press(Key::ArrowDown);
     harness.run();
     assert_eq!(
@@ -1571,6 +1571,67 @@ fn shows_what_the_language_server_knows_about_the_code() {
     assert_eq!(
         (selection.path.as_str(), selection.start),
         ("README.md", Pos::new(0, 2))
+    );
+}
+
+#[test]
+fn finds_the_usages_of_a_name_and_opens_one() {
+    use serde_json::json;
+
+    let (mut harness, dir) = harness("language-server-usages");
+    let (server, mut peer) = crate::lsp::tests::connect(dir.path());
+    harness
+        .state_mut()
+        .content
+        .open_files
+        .connect_language_server("Rust", server);
+    harness.state_mut().action = Some(Action::Open(Tab::File("src/main.rs".to_string()), 0));
+    harness.run_steps(4);
+    peer.answer_initialize();
+    run_until(&mut harness, |harness| {
+        harness
+            .query_by_label("Starting the Rust language server…")
+            .is_none()
+    });
+    assert_eq!(peer.next()["method"], "initialized");
+    assert_eq!(peer.next()["method"], "textDocument/didOpen");
+    harness.state_mut().content.open_files.reveal(
+        "src/main.rs",
+        Pos::new(0, 4),
+        Pos::new(0, 4),
+        true,
+    );
+    harness.run();
+    harness.key_press_modifiers(Modifiers::ALT, Key::F7);
+    harness.run();
+    let usages = std::iter::repeat_with(|| peer.next())
+        .find(|message| message["method"] != "textDocument/hover")
+        .unwrap();
+    assert_eq!(usages["method"], "textDocument/references");
+    assert_eq!(usages["params"]["position"]["character"], 4);
+    let place = |path: &str, from: u32, to: u32| {
+        json!({
+            "uri": crate::lsp::uri(&dir.path().join(path)),
+            "range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}},
+        })
+    };
+    peer.send(json!({"jsonrpc": "2.0", "id": usages["id"], "result": [
+        place("src/main.rs", 3, 7),
+        place("README.md", 2, 8),
+    ]}));
+    run_until(&mut harness, |harness| {
+        harness.query_by_label("Usages of main").is_some()
+    });
+    assert!(harness.query_by_label("2 usages in 2 files").is_some());
+    harness
+        .get_by_role_and_label(egui::Role::Button, "README.md:1")
+        .click();
+    harness.run();
+    assert!(harness.query_by_label("Usages of main").is_none());
+    let selection = harness.state().content.open_files.selection().unwrap();
+    assert_eq!(
+        (selection.path.as_str(), selection.start, selection.end),
+        ("README.md", Pos::new(0, 2), Pos::new(0, 8))
     );
 }
 
