@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 
@@ -17,16 +17,27 @@ pub struct Snapshot {
     pub status: Status,
     pub commits: Vec<Commit>,
     pub head: String,
+    pub stamps: Vec<(String, SystemTime)>,
 }
 
 impl Snapshot {
     pub fn take(repo: &Repo) -> Result<Self, String> {
+        let files = repo.list_files()?;
+        let stamps = files
+            .iter()
+            .filter(|path| crate::lsp::language_of(path).is_some())
+            .filter_map(|path| {
+                let stamp = std::fs::metadata(repo.root.join(path)).and_then(|m| m.modified());
+                Some((path.clone(), stamp.ok()?))
+            })
+            .collect();
         Ok(Self {
             changes: repo.changes()?,
-            files: repo.list_files()?,
+            files,
             status: repo.status(),
             commits: repo.log(0, crate::git::PAGE)?,
             head: repo.head(),
+            stamps,
         })
     }
 }

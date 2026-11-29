@@ -7,6 +7,7 @@ use egui_tiles::{Container, Tile, TileId, Tree};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{Agent, Choice, Tuning};
+use crate::editor::file_view::is_within;
 use crate::git::CommitRange;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -556,6 +557,36 @@ impl Workspace {
         }
     }
 
+    pub fn move_file(&mut self, from: &str, to: &str) {
+        for window in &mut self.windows {
+            for (_, tile) in window.tree.tiles.iter_mut() {
+                if let Tile::Pane(Tab::File(path)) = tile
+                    && path == from
+                {
+                    *path = to.to_string();
+                }
+            }
+        }
+    }
+
+    pub fn close_files_within(&mut self, dir: &str) {
+        for window in &mut self.windows {
+            let closing: Vec<TileId> = window
+                .tree
+                .tiles
+                .iter()
+                .filter_map(|(id, tile)| match tile {
+                    Tile::Pane(Tab::File(path)) if is_within(path, dir) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            for tile in closing {
+                window.remove(tile);
+            }
+        }
+        self.prune();
+    }
+
     pub fn prune(&mut self) {
         let mut index = 0;
         self.windows.retain(|window| {
@@ -594,6 +625,20 @@ mod tests {
     fn starts_with_the_review() {
         let workspace = Workspace::default();
         assert_eq!(tabs(&workspace.windows[0]), ["Review"]);
+    }
+
+    #[test]
+    fn closes_the_tabs_of_a_deleted_file_or_directory() {
+        let mut workspace = Workspace::default();
+        for path in ["src/a.rs", "src/ab.rs", "src/old/c.rs", "src/old/d.rs"] {
+            workspace.open(file(path), 0);
+        }
+        workspace.close_files_within("src/a.rs");
+        workspace.close_files_within("src/old");
+        assert_eq!(tabs(&workspace.windows[0]), ["Review", "ab.rs"]);
+        assert!(is_within("src/a.rs", "src/a.rs"));
+        assert!(is_within("src/old/c.rs", "src/old"));
+        assert!(!is_within("src/ab.rs", "src/a"));
     }
 
     #[test]

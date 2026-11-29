@@ -18,8 +18,15 @@ pub enum Encoding {
 
 #[derive(Debug, PartialEq)]
 pub enum Message {
-    Response { id: u64, result: Value },
-    Notification { method: String, params: Value },
+    Response {
+        id: u64,
+        result: Value,
+        error: Option<String>,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
 }
 
 struct Progress {
@@ -203,7 +210,8 @@ impl Server {
                     self.initialized(&result);
                     return None;
                 }
-                Some(Message::Response { id, result })
+                let error = message["error"]["message"].as_str().map(str::to_string);
+                Some(Message::Response { id, result, error })
             }
             (None, Some(method)) if method == "$/progress" => {
                 self.track_progress(params);
@@ -274,6 +282,11 @@ fn initialize_params(root: &Path) -> Value {
             "workspace": {
                 "configuration": true,
                 "workspaceFolders": true,
+                "workspaceEdit": {
+                    "documentChanges": true,
+                    "resourceOperations": ["create", "rename", "delete"]
+                },
+                "didChangeWatchedFiles": {"dynamicRegistration": false},
                 "textDocumentContent": {}
             },
             "textDocument": {
@@ -281,6 +294,7 @@ fn initialize_params(root: &Path) -> Value {
                 "hover": {"contentFormat": ["markdown", "plaintext"]},
                 "definition": {"linkSupport": true},
                 "references": {},
+                "rename": {},
                 "completion": {
                     "completionItem": {
                         "snippetSupport": true,

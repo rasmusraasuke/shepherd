@@ -1578,30 +1578,7 @@ fn shows_what_the_language_server_knows_about_the_code() {
 fn finds_the_usages_of_a_name_and_opens_one() {
     use serde_json::json;
 
-    let (mut harness, dir) = harness("language-server-usages");
-    let (server, mut peer) = crate::lsp::tests::connect(dir.path());
-    harness
-        .state_mut()
-        .content
-        .open_files
-        .connect_language_server("Rust", server);
-    harness.state_mut().action = Some(Action::Open(Tab::File("src/main.rs".to_string()), 0));
-    harness.run_steps(4);
-    peer.answer_initialize();
-    run_until(&mut harness, |harness| {
-        harness
-            .query_by_label("Starting the Rust language server…")
-            .is_none()
-    });
-    assert_eq!(peer.next()["method"], "initialized");
-    assert_eq!(peer.next()["method"], "textDocument/didOpen");
-    harness.state_mut().content.open_files.reveal(
-        "src/main.rs",
-        Pos::new(0, 4),
-        Pos::new(0, 4),
-        true,
-    );
-    harness.run();
+    let (mut harness, dir, mut peer) = with_main_rs_at("language-server-usages", Pos::new(0, 4));
     harness.key_press_modifiers(Modifiers::ALT, Key::F7);
     harness.run();
     let usages = std::iter::repeat_with(|| peer.next())
@@ -1632,6 +1609,172 @@ fn finds_the_usages_of_a_name_and_opens_one() {
     assert_eq!(
         (selection.path.as_str(), selection.start, selection.end),
         ("README.md", Pos::new(0, 2), Pos::new(0, 8))
+    );
+}
+
+fn with_main_rs_at(
+    name: &str,
+    cursor: Pos,
+) -> (Harness<'static, App>, TempDir, crate::lsp::tests::Peer) {
+    let (mut harness, dir) = harness(name);
+    let (server, mut peer) = crate::lsp::tests::connect(dir.path());
+    harness
+        .state_mut()
+        .content
+        .open_files
+        .connect_language_server("Rust", server);
+    harness.state_mut().action = Some(Action::Open(Tab::File("src/main.rs".to_string()), 0));
+    harness.run_steps(4);
+    peer.answer_initialize();
+    run_until(&mut harness, |harness| {
+        harness
+            .query_by_label("Starting the Rust language server…")
+            .is_none()
+    });
+    assert_eq!(peer.next()["method"], "initialized");
+    assert_eq!(peer.next()["method"], "textDocument/didOpen");
+    harness
+        .state_mut()
+        .content
+        .open_files
+        .reveal("src/main.rs", cursor, cursor, true);
+    harness.run();
+    (harness, dir, peer)
+}
+
+fn next_message(peer: &mut crate::lsp::tests::Peer, method: &str) -> serde_json::Value {
+    std::iter::repeat_with(|| peer.next())
+        .find(|message| message["method"] == method)
+        .unwrap()
+}
+
+fn rename_to(
+    harness: &mut Harness<'static, App>,
+    peer: &mut crate::lsp::tests::Peer,
+    name: &str,
+) -> serde_json::Value {
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::F6);
+    wait_for(harness, "Enter to rename, Esc to cancel");
+    harness.event(egui::Event::Text(name.to_string()));
+    harness.key_press(Key::Enter);
+    harness.run();
+    next_message(peer, "textDocument/rename")
+}
+
+fn edit_of(dir: &TempDir, path: &str, from: u32, to: u32) -> serde_json::Value {
+    serde_json::json!({
+        "textDocument": {"uri": crate::lsp::uri(&dir.path().join(path)), "version": null},
+        "edits": [{
+            "range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}},
+            "newText": "start",
+        }],
+    })
+}
+
+fn wait_until_renamed(harness: &mut Harness<'static, App>) {
+    run_until(harness, |harness| {
+        harness
+            .query_by_label("Enter to rename, Esc to cancel")
+            .is_none()
+    });
+}
+
+#[test]
+fn renames_a_name_in_open_files_and_on_disk() {
+    use serde_json::json;
+
+    let (mut harness, dir, mut peer) = with_main_rs_at("language-server-rename", Pos::new(0, 5));
+    let request = rename_to(&mut harness, &mut peer, "x y");
+    assert_eq!(request["params"]["newName"], "x y");
+    assert!(harness.query_by_label("Renaming…").is_some());
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32600, "message": "Not a valid name"}}));
+    wait_for(&mut harness, "Not a valid name");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Not a valid name").is_none());
+
+    let request = rename_to(&mut harness, &mut peer, "start");
+    assert_eq!(request["params"]["position"]["character"], 3);
+    assert_eq!(request["params"]["newName"], "start");
+    peer.send(
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"documentChanges": [
+            edit_of(&dir, "src/main.rs", 3, 7),
+            edit_of(&dir, "README.md", 2, 8),
+        ]}}),
+    );
+    wait_until_renamed(&mut harness);
+    let open_files = &mut harness.state_mut().content.open_files;
+    let (buffer, _) = open_files.text("src/main.rs", false).unwrap();
+    assert_eq!(buffer.text(), "fn start() {}\n");
+    assert_eq!(buffer.cursor(), Pos::new(0, 5));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# start\n"
+    );
+}
+
+#[test]
+fn moves_the_tab_of_a_file_the_rename_moves_and_tells_the_server() {
+    use serde_json::json;
+
+    let (mut harness, dir, mut peer) = with_main_rs_at("language-server-move", Pos::new(0, 5));
+    dir.write("src/lib.rs", "pub use main;\n");
+    let request = rename_to(&mut harness, &mut peer, "start");
+    let root = harness.state().content.root.clone();
+    let uri = |path: &str| crate::lsp::uri(&root.join(path));
+    peer.send(
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"documentChanges": [
+            edit_of(&dir, "src/main.rs", 3, 7),
+            {"kind": "rename", "oldUri": uri("src/main.rs"), "newUri": uri("src/start.rs")},
+            edit_of(&dir, "src/lib.rs", 8, 12),
+        ]}}),
+    );
+    wait_until_renamed(&mut harness);
+    assert_eq!(
+        next_message(&mut peer, "workspace/didChangeWatchedFiles")["params"]["changes"],
+        json!([
+            {"uri": uri("src/main.rs"), "type": 3},
+            {"uri": uri("src/start.rs"), "type": 1},
+            {"uri": uri("src/lib.rs"), "type": 2},
+        ])
+    );
+    assert!(open_tabs(&harness)[0].contains(&file("src/start.rs")));
+    assert!(!open_tabs(&harness)[0].contains(&file("src/main.rs")));
+    assert!(!dir.path().join("src/main.rs").exists());
+    harness.state_mut().content.open_files.save_all();
+    let read = |path: &str| std::fs::read_to_string(dir.path().join(path)).unwrap();
+    assert_eq!(read("src/start.rs"), "fn start() {}\n");
+    assert_eq!(read("src/lib.rs"), "pub use start;\n");
+    assert!(
+        harness
+            .query_by_label("Enter to rename, Esc to cancel")
+            .is_none()
+    );
+}
+
+#[test]
+fn closes_the_tab_of_a_file_the_rename_deletes() {
+    use serde_json::json;
+
+    let (mut harness, dir, mut peer) = with_main_rs_at("language-server-delete", Pos::new(0, 5));
+    let open_files = &mut harness.state_mut().content.open_files;
+    open_files.text("src/main.rs", false).unwrap().0.insert("x");
+    let request = rename_to(&mut harness, &mut peer, "start");
+    let uri = crate::lsp::uri(&dir.path().join("src/main.rs"));
+    peer.send(
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"documentChanges": [
+            {"kind": "delete", "uri": uri},
+        ]}}),
+    );
+    run_until(&mut harness, |harness| {
+        !open_tabs(harness)[0].contains(&file("src/main.rs"))
+    });
+    harness.state_mut().content.open_files.save_all();
+    assert!(!dir.path().join("src/main.rs").exists());
+    assert!(
+        harness
+            .query_by_label("Enter to rename, Esc to cancel")
+            .is_none()
     );
 }
 

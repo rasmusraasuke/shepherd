@@ -10,8 +10,9 @@ use crate::editor::buffer::{Buffer, Pos};
 use crate::editor::highlight::Highlighter;
 use crate::editor::image_view::{ImageView, Source};
 use crate::git::{Commit, Hunk, Repo};
+use crate::lsp::completion::TextEdit;
 use crate::lsp::install::Installer;
-use crate::lsp::{Event, Lsp};
+use crate::lsp::{Change, Event, Lsp, OnDisk};
 use crate::panels::search::{FileFound, Reveal};
 use crate::panels::usages::Usages;
 use crate::review::line_diff;
@@ -31,6 +32,8 @@ pub struct OpenFiles {
     lsp: Lsp,
     reveal: Option<Reveal>,
     usages: Option<(String, Usages)>,
+    moved: Vec<(String, String)>,
+    deleted: Vec<String>,
 }
 
 pub struct Selection {
@@ -70,6 +73,8 @@ impl OpenFiles {
             commit_to_open: None,
             reveal: None,
             usages: None,
+            moved: Vec::new(),
+            deleted: Vec::new(),
         }
     }
 
@@ -123,6 +128,138 @@ impl OpenFiles {
         }
     }
 
+    pub fn take_moved(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.moved)
+    }
+
+    pub fn take_deleted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.deleted)
+    }
+
+    fn forget_deleted(&mut self, deleted: &str) {
+        let open: Vec<String> = self
+            .files
+            .keys()
+            .filter(|path| is_within(path, deleted))
+            .cloned()
+            .collect();
+        for path in open {
+            self.files.remove(&path);
+            self.lsp.close(&path);
+        }
+        if self
+            .last_active
+            .as_deref()
+            .is_some_and(|path| is_within(path, deleted))
+        {
+            self.last_active = None;
+        }
+        self.deleted.push(deleted.to_string());
+    }
+
+    pub fn files_on_disk(&mut self, stamps: &[(String, SystemTime)]) {
+        self.lsp.files_on_disk(stamps);
+    }
+
+    fn apply_changes(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        let mut failed = Vec::new();
+        let mut on_disk = Vec::new();
+        for change in changes {
+            let (path, done) = match change {
+                Change::Edit { path, edits } => {
+                    let done = self.apply_edits(&path, edits);
+                    if done == Ok(true) {
+                        on_disk.push((path.clone(), OnDisk::Changed));
+                    }
+                    (path, done.map(|_| ()))
+                }
+                Change::Create { path, overwrite } => {
+                    let file = self.root.join(&path);
+                    let done = if file.exists() && !overwrite {
+                        Ok(())
+                    } else {
+                        on_disk.push((path.clone(), OnDisk::Created));
+                        create_parent(&file).and_then(|()| fs::write(&file, ""))
+                    };
+                    (path, done.map_err(|e| e.to_string()))
+                }
+                Change::Rename {
+                    from,
+                    to,
+                    overwrite,
+                } => {
+                    let done = self.move_file(&from, &to, overwrite);
+                    if done.is_ok() {
+                        on_disk.push((from.clone(), OnDisk::Deleted));
+                        on_disk.push((to, OnDisk::Created));
+                    }
+                    (from, done)
+                }
+                Change::Delete { path } => {
+                    let file = self.root.join(&path);
+                    let done = match fs::metadata(&file) {
+                        Err(_) => Ok(()),
+                        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&file),
+                        Ok(_) => fs::remove_file(&file),
+                    };
+                    if done.is_ok() {
+                        self.forget_deleted(&path);
+                    }
+                    on_disk.push((path.clone(), OnDisk::Deleted));
+                    (path, done.map_err(|e| e.to_string()))
+                }
+            };
+            if done.is_err() {
+                failed.push(path);
+            }
+        }
+        self.lsp.changed_on_disk(&on_disk);
+        match failed.as_slice() {
+            [] => Ok(()),
+            _ => Err(format!("Cannot change {}", failed.join(", "))),
+        }
+    }
+
+    fn apply_edits(&mut self, path: &str, edits: Vec<TextEdit>) -> Result<bool, String> {
+        let edits: Vec<(Pos, Pos, String)> = edits
+            .into_iter()
+            .map(|edit| (edit.start, edit.end, edit.text))
+            .collect();
+        if let Some(Ok(buffer)) = self.files.get_mut(path).map(|file| &mut file.buffer) {
+            buffer.apply_keeping_cursor(&edits);
+            return Ok(false);
+        }
+        let file = self.root.join(path);
+        let mut buffer = Buffer::new(&read(&file)?);
+        buffer.apply(&edits, usize::MAX, 0..0);
+        fs::write(&file, buffer.text()).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn move_file(&mut self, from: &str, to: &str, overwrite: bool) -> Result<(), String> {
+        let target = self.root.join(to);
+        if target.exists() && !overwrite {
+            return Err(format!("{to} already exists"));
+        }
+        if let Some(file) = self.files.get_mut(from) {
+            file.save(self.repo.as_ref());
+        }
+        create_parent(&target)
+            .and_then(|()| fs::rename(self.root.join(from), &target))
+            .map_err(|e| e.to_string())?;
+        if let Some(mut file) = self.files.remove(from) {
+            self.lsp.close(from);
+            file.modified = modified(&target);
+            file.path = target;
+            self.files.insert(to.to_string(), file);
+            if self.last_active.as_deref() == Some(from) {
+                self.last_active = Some(to.to_string());
+            }
+        }
+        self.moved.push((from.to_string(), to.to_string()));
+        Ok(())
+    }
+
     pub fn poll_language_servers(&mut self) {
         for (path, file) in &self.files {
             if let Ok(buffer) = &file.buffer {
@@ -158,6 +295,18 @@ impl OpenFiles {
                     }
                 }
                 Event::Usages { path, name, found } => self.found_usages(path, name, found),
+                Event::Renamed { path, changes } => {
+                    let moved = self.moved.len();
+                    let error = changes
+                        .and_then(|changes| self.apply_changes(changes))
+                        .err();
+                    let path = self.moved[moved..].iter().fold(path, |path, (from, to)| {
+                        if path == *from { to.clone() } else { path }
+                    });
+                    if let Some(file) = self.files.get_mut(&path) {
+                        file.editor.renamed(error);
+                    }
+                }
                 Event::Definition { path, start, .. } => {
                     self.reveal = Some(Reveal {
                         path,
@@ -179,6 +328,9 @@ impl OpenFiles {
             }
             if let Some(pos) = file.editor.take_usages_request() {
                 self.lsp.usages(path, pos);
+            }
+            if let Some((pos, name)) = file.editor.take_rename_request() {
+                self.lsp.rename(path, pos, &name);
             }
             if let Some(pos) = file.editor.take_completion_request() {
                 self.lsp.complete(path, pos);
@@ -618,6 +770,18 @@ pub fn read(path: &Path) -> Result<String, String> {
         return Err("Binary file".to_string());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn is_within(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn create_parent(file: &Path) -> std::io::Result<()> {
+    match file.parent() {
+        Some(parent) => fs::create_dir_all(parent),
+        None => Ok(()),
+    }
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {

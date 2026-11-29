@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::editor::highlight::Highlighter;
+use crate::lsp::completion::TextEdit;
 use crate::panels::search::{FileFound, Found};
 use crate::testing::TempDir;
 
@@ -349,6 +350,132 @@ fn finds_the_usages_of_a_name_by_file_and_line() {
             ],
         }]
     );
+}
+
+#[test]
+fn renames_a_name_with_the_edits_of_every_file() {
+    let dir = TempDir::new("lsp-rename");
+    dir.write("src/B.kt", "val b = \"😀\" + run()\n");
+    let (mut lsp, mut peer) = started(&dir);
+    lsp.sync("a.kt", &Buffer::new("fun run() = 1\n"));
+    peer.next();
+    lsp.rename("a.kt", Pos::new(0, 5), "start");
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/rename");
+    assert_eq!(request["params"]["position"]["character"], 5);
+    assert_eq!(request["params"]["newName"], "start");
+    let edit = |from: u32, to: u32| json!({"range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}}, "newText": "start"});
+    let file = |path: &str| uri(&dir.path().join(path));
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+        "changes": {file("a.kt"): [edit(4, 7)]},
+        "documentChanges": [
+            {"kind": "rename", "oldUri": file("src/B.kt"), "newUri": file("src/C.kt")},
+            {"textDocument": {"uri": file("src/C.kt"), "version": null}, "edits": [edit(15, 18)]},
+            {"kind": "create", "uri": file("src/D.kt"), "options": {"overwrite": true}},
+            {"kind": "delete", "uri": file("src/E.kt")},
+        ],
+    }}));
+    let renamed = |start: Pos, end: Pos| TextEdit {
+        start,
+        end,
+        text: "start".to_string(),
+    };
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [Event::Renamed {
+            path: "a.kt".to_string(),
+            changes: Ok(vec![
+                Change::Edit {
+                    path: "a.kt".to_string(),
+                    edits: vec![renamed(Pos::new(0, 4), Pos::new(0, 7))],
+                },
+                Change::Rename {
+                    from: "src/B.kt".to_string(),
+                    to: "src/C.kt".to_string(),
+                    overwrite: false,
+                },
+                Change::Edit {
+                    path: "src/C.kt".to_string(),
+                    edits: vec![renamed(Pos::new(0, 14), Pos::new(0, 17))],
+                },
+                Change::Create {
+                    path: "src/D.kt".to_string(),
+                    overwrite: true,
+                },
+                Change::Delete {
+                    path: "src/E.kt".to_string(),
+                },
+            ]),
+        }]
+    );
+
+    lsp.rename("a.kt", Pos::new(0, 0), "x");
+    let request = peer.next();
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32600, "message": "Cannot rename a keyword"}}));
+    lsp.rename("a.kt", Pos::new(0, 11), "x");
+    let request = peer.next();
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": null}));
+    assert_eq!(
+        events_until(&mut lsp, 2),
+        [
+            Event::Renamed {
+                path: "a.kt".to_string(),
+                changes: Err("Cannot rename a keyword".to_string()),
+            },
+            Event::Renamed {
+                path: "a.kt".to_string(),
+                changes: Err("Nothing to rename here".to_string()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn tells_the_server_about_files_changed_on_disk_but_not_open() {
+    let dir = TempDir::new("lsp-on-disk");
+    let (mut lsp, mut peer) = started(&dir);
+    lsp.sync("a.kt", &Buffer::new("val a = 1\n"));
+    peer.next();
+    let at = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let stamps = |all: &[(&str, u64)]| -> Vec<(String, SystemTime)> {
+        all.iter()
+            .map(|(path, seconds)| (path.to_string(), at(*seconds)))
+            .collect()
+    };
+    lsp.files_on_disk(&stamps(&[
+        ("a.kt", 1),
+        ("b.kt", 1),
+        ("c.kt", 1),
+        ("main.rs", 1),
+    ]));
+    lsp.files_on_disk(&stamps(&[
+        ("a.kt", 2),
+        ("b.kt", 2),
+        ("d.kt", 1),
+        ("main.rs", 2),
+    ]));
+    let change = |path: &str, kind: u8| json!({"uri": uri(&dir.path().join(path)), "type": kind});
+    let told = peer.next();
+    assert_eq!(told["method"], "workspace/didChangeWatchedFiles");
+    assert_eq!(
+        told["params"]["changes"],
+        json!([change("b.kt", 2), change("c.kt", 3), change("d.kt", 1)])
+    );
+
+    dir.write("e.kt", "val e = 1\n");
+    lsp.changed_on_disk(&[("e.kt".to_string(), OnDisk::Created)]);
+    assert_eq!(peer.next()["params"]["changes"], json!([change("e.kt", 1)]));
+    let mut now = stamps(&[("a.kt", 2), ("b.kt", 2), ("d.kt", 1), ("main.rs", 2)]);
+    now.push((
+        "e.kt".to_string(),
+        fs::metadata(dir.path().join("e.kt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+    ));
+    lsp.files_on_disk(&now);
+    lsp.hover("a.kt", Pos::new(0, 4));
+    assert_eq!(peer.next()["method"], "textDocument/hover");
 }
 
 #[test]

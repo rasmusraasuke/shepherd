@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::SystemTime;
 
 use eframe::egui;
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use crate::editor::buffer::{Buffer, Pos, name_at};
 use crate::editor::highlight::Highlighter;
 use crate::panels::search::{FileFound, Found};
 use crate::ui::status::Item;
-use completion::Completion;
+use completion::{Completion, TextEdit, text_edits};
 use install::{Installer, Method, Progress};
 pub use server::{Encoding, Message, Server};
 
@@ -158,6 +159,33 @@ impl Diagnostic {
 }
 
 #[derive(Debug, PartialEq)]
+pub enum Change {
+    Edit {
+        path: String,
+        edits: Vec<TextEdit>,
+    },
+    Create {
+        path: String,
+        overwrite: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+        overwrite: bool,
+    },
+    Delete {
+        path: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OnDisk {
+    Created = 1,
+    Changed = 2,
+    Deleted = 3,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Event {
     Hover {
         path: String,
@@ -186,6 +214,10 @@ pub enum Event {
         index: usize,
         item: Value,
     },
+    Renamed {
+        path: String,
+        changes: Result<Vec<Change>, String>,
+    },
 }
 
 enum Request {
@@ -209,6 +241,9 @@ enum Request {
     Usages {
         path: String,
         name: String,
+    },
+    Rename {
+        path: String,
     },
     Content {
         uri: String,
@@ -286,6 +321,7 @@ pub struct Lsp {
     servers: HashMap<&'static str, Slot>,
     documents: HashMap<String, Document>,
     diagnostics: HashMap<String, Arc<Vec<Diagnostic>>>,
+    stamps: Option<HashMap<String, SystemTime>>,
 }
 
 impl Lsp {
@@ -300,6 +336,7 @@ impl Lsp {
             servers: HashMap::new(),
             documents: HashMap::new(),
             diagnostics: HashMap::new(),
+            stamps: None,
         }
     }
 
@@ -399,6 +436,65 @@ impl Lsp {
         }
     }
 
+    pub fn files_on_disk(&mut self, stamps: &[(String, SystemTime)]) {
+        let now: HashMap<String, SystemTime> = stamps.iter().cloned().collect();
+        let Some(before) = self.stamps.replace(now.clone()) else {
+            return;
+        };
+        let mut changes: Vec<(String, OnDisk)> = now
+            .iter()
+            .filter_map(|(path, stamp)| match before.get(path) {
+                None => Some((path.clone(), OnDisk::Created)),
+                Some(was) if was != stamp => Some((path.clone(), OnDisk::Changed)),
+                Some(_) => None,
+            })
+            .chain(
+                before
+                    .keys()
+                    .filter(|path| !now.contains_key(*path))
+                    .map(|path| (path.clone(), OnDisk::Deleted)),
+            )
+            .collect();
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        self.tell_watched(&changes);
+    }
+
+    pub fn changed_on_disk(&mut self, changes: &[(String, OnDisk)]) {
+        if let Some(stamps) = &mut self.stamps {
+            for (path, change) in changes {
+                let stamp = std::fs::metadata(self.root.join(path)).and_then(|m| m.modified());
+                match (change, stamp) {
+                    (OnDisk::Deleted, _) | (_, Err(_)) => stamps.remove(path),
+                    (_, Ok(stamp)) => stamps.insert(path.clone(), stamp),
+                };
+            }
+        }
+        self.tell_watched(changes);
+    }
+
+    fn tell_watched(&mut self, changes: &[(String, OnDisk)]) {
+        let mut by_language: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+        for (path, change) in changes {
+            if *change == OnDisk::Changed && self.documents.contains_key(path) {
+                continue;
+            }
+            if let Some((language, _)) = language_of(path) {
+                by_language
+                    .entry(language.name)
+                    .or_default()
+                    .push(json!({"uri": uri(&self.root.join(path)), "type": *change as u8}));
+            }
+        }
+        for (language, changes) in by_language {
+            if let Some(running) = self.servers.get_mut(language).and_then(Slot::running) {
+                running.server.notify(
+                    "workspace/didChangeWatchedFiles",
+                    json!({"changes": changes}),
+                );
+            }
+        }
+    }
+
     pub fn saved(&mut self, path: &str) {
         self.tell(path, "textDocument/didSave");
     }
@@ -447,6 +543,23 @@ impl Lsp {
         }
     }
 
+    pub fn rename(&mut self, path: &str, pos: Pos, name: &str) {
+        if let Some((running, document)) = self.running(path) {
+            let request = Request::Rename {
+                path: path.to_string(),
+            };
+            let params = json!({"newName": name});
+            ask_at(
+                running,
+                document,
+                pos,
+                "textDocument/rename",
+                params,
+                request,
+            );
+        }
+    }
+
     pub fn complete(&mut self, path: &str, pos: Pos) {
         let request = Request::Completion {
             path: path.to_string(),
@@ -475,6 +588,7 @@ impl Lsp {
         let mut contents = Vec::new();
         let mut completed = Vec::new();
         let mut usages = Vec::new();
+        let mut renamed = Vec::new();
         if let Some((ctx, installer)) = &self.start {
             for slot in self.servers.values_mut() {
                 let Slot::Finding { found, .. } = slot else {
@@ -506,7 +620,7 @@ impl Lsp {
             let encoding = running.server.encoding;
             for message in messages {
                 match message {
-                    Message::Response { id, result } => match running.pending.remove(&id) {
+                    Message::Response { id, result, error } => match running.pending.remove(&id) {
                         Some(Request::Hover { path, pos }) => {
                             if let Some(text) = hover_text(&result["contents"]) {
                                 events.push(Event::Hover { path, pos, text });
@@ -542,6 +656,9 @@ impl Lsp {
                         },
                         Some(Request::Usages { path, name }) => {
                             usages.push((path, name, result, encoding));
+                        }
+                        Some(Request::Rename { path }) => {
+                            renamed.push((path, result, error, encoding));
                         }
                         Some(Request::Content { uri, range }) => {
                             if let Some(text) = result["text"].as_str() {
@@ -588,6 +705,15 @@ impl Lsp {
         for (path, name, result, encoding) in usages {
             let found = self.found(&result, encoding);
             events.push(Event::Usages { path, name, found });
+        }
+        for (path, result, error, encoding) in renamed {
+            let changes = match error {
+                Some(error) => Err(error),
+                None => Some(self.workspace_changes(&result, encoding))
+                    .filter(|edits| !edits.is_empty())
+                    .ok_or_else(|| "Nothing to rename here".to_string()),
+            };
+            events.push(Event::Renamed { path, changes });
         }
         for (language, uri, range, text, encoding) in contents {
             if let Some(path) = self.keep_source(language, uri, &text) {
@@ -647,6 +773,44 @@ impl Lsp {
                 FileFound { path, found }
             })
             .collect()
+    }
+
+    fn workspace_changes(&self, result: &Value, encoding: Encoding) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for (uri, edits) in result["changes"].as_object().into_iter().flatten() {
+            if let Some(path) = self.relative(uri) {
+                let edits = text_edits(edits, &self.lines_of(&path), encoding);
+                changes.push(Change::Edit { path, edits });
+            }
+        }
+        let mut moved: HashMap<String, String> = HashMap::new();
+        for change in result["documentChanges"].as_array().into_iter().flatten() {
+            let path_at = |key: &str| change[key].as_str().and_then(|uri| self.relative(uri));
+            let overwrite = change["options"]["overwrite"].as_bool().unwrap_or(false);
+            let change = match change["kind"].as_str() {
+                Some("create") => path_at("uri").map(|path| Change::Create { path, overwrite }),
+                Some("rename") => path_at("oldUri").zip(path_at("newUri")).map(|(from, to)| {
+                    let source = moved.get(&from).cloned().unwrap_or_else(|| from.clone());
+                    moved.insert(to.clone(), source);
+                    Change::Rename {
+                        from,
+                        to,
+                        overwrite,
+                    }
+                }),
+                Some("delete") => path_at("uri").map(|path| Change::Delete { path }),
+                _ => change["textDocument"]["uri"]
+                    .as_str()
+                    .and_then(|uri| self.relative(uri))
+                    .map(|path| {
+                        let lines = self.lines_of(moved.get(&path).unwrap_or(&path));
+                        let edits = text_edits(&change["edits"], &lines, encoding);
+                        Change::Edit { path, edits }
+                    }),
+            };
+            changes.extend(change);
+        }
+        changes
     }
 
     fn keep_source(&mut self, language: &'static str, uri: String, text: &str) -> Option<String> {
@@ -745,7 +909,10 @@ impl Lsp {
 
     fn relative(&self, uri: &str) -> Option<String> {
         let path = path_of(uri)?;
-        let canonical = path.canonicalize().ok();
+        let canonical = path.ancestors().find_map(|existing| {
+            let rest = path.strip_prefix(existing).ok()?;
+            Some(existing.canonicalize().ok()?.join(rest))
+        });
         let relative = [Some(&path), canonical.as_ref()]
             .into_iter()
             .flatten()

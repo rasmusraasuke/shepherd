@@ -75,6 +75,23 @@ impl Completion {
     }
 }
 
+pub fn text_edits(edits: &Value, lines: &[String], encoding: Encoding) -> Vec<TextEdit> {
+    edits
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|edit| {
+            let range = &edit["range"];
+            range.is_object().then_some(())?;
+            Some(TextEdit {
+                start: from_lsp(lines, &range["start"], encoding),
+                end: from_lsp(lines, &range["end"], encoding),
+                text: edit["newText"].as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
 pub fn parse(result: &Value, lines: &[String], encoding: Encoding) -> (Vec<Completion>, bool) {
     let (items, incomplete) = match result {
         Value::Array(items) => (items.as_slice(), false),
@@ -116,19 +133,7 @@ fn completion(item: &Value, lines: &[String], encoding: Encoding) -> Option<Comp
         .or(item["insertText"].as_str())
         .unwrap_or(&label)
         .to_string();
-    let extra = item["additionalTextEdits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|edit| {
-            let (start, end) = range_of(&edit["range"])?;
-            Some(TextEdit {
-                start,
-                end,
-                text: edit["newText"].as_str()?.to_string(),
-            })
-        })
-        .collect();
+    let extra = text_edits(&item["additionalTextEdits"], lines, encoding);
     let detail = plain(
         [&item["labelDetails"]["detail"], &item["detail"]]
             .into_iter()

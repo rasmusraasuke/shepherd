@@ -5,6 +5,7 @@ pub mod file_view;
 pub mod highlight;
 pub mod image_view;
 pub mod markdown;
+pub mod rename;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -21,6 +22,7 @@ use code::CodeStyle;
 use completion::{Choice, Completions};
 use highlight::Highlighter;
 use markdown::Block;
+use rename::Rename;
 
 use crate::git::{Commit, Hunk, LineKind, commit_times};
 use crate::lsp::{Diagnostic, Severity};
@@ -49,6 +51,8 @@ pub struct Editor {
     usages: Option<Pos>,
     completions: Option<Completions>,
     completion_request: Option<Pos>,
+    rename: Option<Rename>,
+    rename_request: Option<(Pos, String)>,
 }
 
 struct Hover {
@@ -613,6 +617,21 @@ impl Editor {
         self.usages.take()
     }
 
+    pub fn take_rename_request(&mut self) -> Option<(Pos, String)> {
+        self.rename_request.take()
+    }
+
+    pub fn renamed(&mut self, error: Option<String>) {
+        match (error, &mut self.rename) {
+            (Some(error), Some(rename)) => rename.failed(error),
+            (Some(_), None) => {}
+            (None, _) => {
+                self.rename = None;
+                self.focus = true;
+            }
+        }
+    }
+
     pub fn take_completion_request(&mut self) -> Option<Pos> {
         self.completion_request.take()
     }
@@ -1144,6 +1163,9 @@ impl Editor {
                 if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F7)) {
                     self.usages = Some(buffer.cursor());
                 }
+                if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6)) {
+                    self.rename = Rename::at(buffer);
+                }
                 self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
             }
             let typed = ui.input(|i| {
@@ -1338,6 +1360,23 @@ impl Editor {
             completions.accept(index, buffer);
             response.request_focus();
             self.scroll_to_cursor = true;
+        }
+        if let Some(rename) = &mut self.rename
+            && let Some(row) = row_of(rename.start.line)
+        {
+            let line = layout(ui, &buffer.lines()[rename.start.line]);
+            let word = egui::Rect::from_min_max(
+                egui::pos2(x_at(&line, rename.start.col), row_top(row)),
+                egui::pos2(x_at(&line, rename.end.col), row_top(row + 1)),
+            );
+            match rename.ui(ui, response.id, word) {
+                rename::Outcome::None => {}
+                rename::Outcome::Rename(pos, name) => self.rename_request = Some((pos, name)),
+                rename::Outcome::Cancel => {
+                    self.rename = None;
+                    response.request_focus();
+                }
+            }
         }
         if std::mem::take(&mut self.center_cursor) {
             self.scroll_to_cursor = false;

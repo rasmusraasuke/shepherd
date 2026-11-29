@@ -129,7 +129,9 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   against the SHA-256 sums the sources publish. An installed server is checked for a newer
   version at most once a day, and is kept when there is no network. Java's `jdtls` has to be
   on the PATH. `"download_language_servers": false` in `settings.json` turns the downloads
-  off. The server is told about every edit as it is typed. The middle of the title bar says
+  off. The server is told about every edit as it is typed, and about code files created,
+  changed or deleted on disk while they aren't open, for example by an agent, within
+  two seconds of the change. The middle of the title bar says
   what it is doing: looking for the server, downloading it with how many MB are done,
   importing or indexing the project, or why the server stopped, from the last line of its
   error output.
@@ -161,6 +163,14 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   single usage opens at once; more open a list titled with the name, grouped by file and
   sorted by line with their code highlighted, which is stepped through and opened like the
   results of a search in files.
+- **Rename.** Shift+F6 opens a box under the name at the cursor with the name selected;
+  Enter asks the language server to rename it everywhere and Esc or clicking away cancels.
+  Open files take the edits as one step that undo brings back, with the cursor kept in
+  place, and files that aren't open are changed on disk. Files the server creates, moves or
+  deletes along with it, such as a Kotlin file named after its renamed class, are created,
+  moved or deleted too; the tab of a moved file follows it and the tab of a deleted one
+  closes. When the server refuses, its reason shows in the box so the name can be
+  corrected.
 
 | Key                           | Action                                  |
 |-------------------------------|-----------------------------------------|
@@ -174,6 +184,7 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
 | Cmd+B / Cmd+click             | Go to the definition                    |
 | Ctrl+Space                    | Complete the code at the cursor         |
 | Alt+F7                        | Find the usages                         |
+| Shift+F6                      | Rename                                  |
 | Shift Shift / Cmd+Shift+F     | Search in files                         |
 | Ctrl Ctrl                     | Quick chat with an agent                |
 | Cmd+S                         | Save now                                |

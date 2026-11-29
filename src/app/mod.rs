@@ -360,6 +360,7 @@ impl App {
                 content.history.set_commits(snapshot.commits);
                 content.open_files.set_head(&snapshot.head);
                 content.open_files.reload_changed();
+                content.open_files.files_on_disk(&snapshot.stamps);
                 content.search.files_changed();
             }
             Err(error) => content.error = Some(error),
@@ -658,6 +659,12 @@ impl App {
         }
         self.content.open_files.save_edited(&ctx);
         self.content.open_files.poll_language_servers();
+        for (from, to) in self.content.open_files.take_moved() {
+            self.workspace.move_file(&from, &to);
+        }
+        for path in self.content.open_files.take_deleted() {
+            self.workspace.close_files_within(&path);
+        }
         if let Some(hash) = self.content.open_files.take_commit_to_open() {
             self.action = Some(Action::ShowCommit(hash));
         }

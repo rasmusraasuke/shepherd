@@ -26,8 +26,8 @@ around that loop.
 
 Milestones 1 to 12 are done and FEATURES.md describes what they brought. Milestone 13 has
 begun: language servers start on their own for the files opened, show their diagnostics and
-hover information with its code highlighted, go to definitions, find usages, complete
-code with its imports, and give their diagnostics to agents through
+hover information with its code highlighted, go to definitions, find usages, rename, complete
+code with its imports, hear about files changed on disk, and give their diagnostics to agents through
 `shepherd ctl diagnostics`; the servers are installed on their own when they are missing. What is left of it is below.
 
 ## Milestones
@@ -36,8 +36,7 @@ code with its imports, and give their diagnostics to agents through
 
 The step that lets IntelliJ be closed for good.
 
-- Language server support: rename, formatting, quick fixes, imports
-- Files changed on disk but not open (for example by an agent) reported to the servers
+- Language server support: formatting, quick fixes, imports
 - The same intelligence inside the review: go to definition and find usages from a diff line,
   diagnostics shown on changed lines
 - Structural editing helpers from the syntax tree: selection by syntax node, outline,

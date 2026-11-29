@@ -117,16 +117,19 @@ pub fn word_at(line: &str, col: usize) -> std::ops::Range<usize> {
     start..end
 }
 
-pub fn name_at(line: &str, col: usize) -> String {
+pub fn name_cols_at(line: &str, col: usize) -> Option<std::ops::Range<usize>> {
     let chars: Vec<char> = line.chars().collect();
     let on_word = |col: usize| chars.get(col).is_some_and(|c| kind(*c) == CharKind::Word);
-    match [col, col.wrapping_sub(1)]
+    [col, col.wrapping_sub(1)]
         .into_iter()
         .find(|col| on_word(*col))
-    {
-        Some(col) => chars[word_at(line, col)].iter().collect(),
-        None => String::new(),
-    }
+        .map(|col| word_at(line, col))
+}
+
+pub fn name_at(line: &str, col: usize) -> String {
+    name_cols_at(line, col).map_or_else(String::new, |cols| {
+        line.chars().skip(cols.start).take(cols.len()).collect()
+    })
 }
 
 fn indent_of(line: &str) -> usize {
@@ -628,6 +631,33 @@ impl Buffer {
         self.select(pos_of(chosen.start), pos_of(chosen.end));
     }
 
+    pub fn apply_keeping_cursor(&mut self, edits: &[(Pos, Pos, String)]) {
+        let mut order: Vec<&(Pos, Pos, String)> = edits.iter().collect();
+        order.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        let cursor = order
+            .iter()
+            .fold(self.cursor, |cursor, (start, end, text)| {
+                if cursor < *start {
+                    return cursor;
+                }
+                let new_end = end_of(*start, text);
+                if cursor < *end {
+                    return if text.contains('\n') || start.line != cursor.line {
+                        *start
+                    } else {
+                        Pos::new(start.line, new_end.col.min(cursor.col))
+                    };
+                }
+                if cursor.line == end.line {
+                    Pos::new(new_end.line, new_end.col + cursor.col - end.col)
+                } else {
+                    Pos::new(cursor.line + new_end.line - end.line, cursor.col)
+                }
+            });
+        self.apply(edits, usize::MAX, 0..0);
+        self.set_cursor(self.clamp(cursor), false);
+    }
+
     pub fn replace_lines(&mut self, range: std::ops::Range<usize>, with: &[String]) {
         let (start, end, text) = if range.end < self.lines.len() {
             (
@@ -995,5 +1025,53 @@ mod tests {
         );
         buffer.undo();
         assert_eq!(shown(&buffer), "package a\n\nval x = li|\n");
+    }
+
+    #[test]
+    fn applies_edits_around_the_cursor_keeping_it_in_place() {
+        let rename = |text: &str, edits: &[(Pos, Pos, &str)]| {
+            let mut buffer = buffer(text);
+            let edits: Vec<(Pos, Pos, String)> = edits
+                .iter()
+                .map(|(start, end, text)| (*start, *end, text.to_string()))
+                .collect();
+            buffer.apply_keeping_cursor(&edits);
+            shown(&buffer)
+        };
+        let names = [
+            (Pos::new(0, 4), Pos::new(0, 7), "total"),
+            (Pos::new(1, 0), Pos::new(1, 3), "total"),
+            (Pos::new(1, 6), Pos::new(1, 9), "total"),
+        ];
+        assert_eq!(
+            rename("val sum = 1\nsum + s|um", &names),
+            "val total = 1\ntotal + t|otal"
+        );
+        assert_eq!(
+            rename("val sum = 1\nsum + sum|", &names),
+            "val total = 1\ntotal + total|"
+        );
+        assert_eq!(
+            rename("val sum = 1\nsum + sum\nx|", &names),
+            "val total = 1\ntotal + total\nx|"
+        );
+        assert_eq!(
+            rename(
+                "val sum = 1\nsum + s|um",
+                &[(Pos::new(1, 6), Pos::new(1, 9), "s")]
+            ),
+            "val sum = 1\nsum + s|"
+        );
+        assert_eq!(
+            rename("a\nb\nc|", &[(Pos::new(0, 1), Pos::new(1, 1), "")]),
+            "a\nc|"
+        );
+        let mut buffer = buffer("val sum| = sum");
+        buffer.apply_keeping_cursor(&[
+            (Pos::new(0, 4), Pos::new(0, 7), "total".to_string()),
+            (Pos::new(0, 10), Pos::new(0, 13), "total".to_string()),
+        ]);
+        buffer.undo();
+        assert_eq!(buffer.text(), "val sum = sum");
     }
 }
