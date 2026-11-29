@@ -5,10 +5,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers};
 
-use crate::editor::Editor;
 use crate::editor::buffer::{Buffer, Pos};
 use crate::editor::highlight::Highlighter;
 use crate::editor::image_view::{ImageView, Source};
+use crate::editor::{Ask, Editor};
 use crate::git::{Commit, Hunk, Repo};
 use crate::lsp::completion::TextEdit;
 use crate::lsp::install::Installer;
@@ -307,6 +307,25 @@ impl OpenFiles {
                         file.editor.renamed(error);
                     }
                 }
+                Event::Actions { path, pos, actions } => {
+                    if let Some(file) = self.files.get_mut(&path) {
+                        file.editor.set_actions(pos, actions);
+                    }
+                }
+                Event::Apply { path, changes } => {
+                    if let Err(error) = self.apply_changes(changes)
+                        && let Some(file) = path
+                            .or_else(|| self.last_active.clone())
+                            .and_then(|path| self.files.get_mut(&path))
+                    {
+                        file.editor.failed(error);
+                    }
+                }
+                Event::Failed { path, message } => {
+                    if let Some(file) = self.files.get_mut(&path) {
+                        file.editor.failed(message);
+                    }
+                }
                 Event::Definition { path, start, .. } => {
                     self.reveal = Some(Reveal {
                         path,
@@ -331,6 +350,18 @@ impl OpenFiles {
             }
             if let Some((pos, name)) = file.editor.take_rename_request() {
                 self.lsp.rename(path, pos, &name);
+            }
+            for ask in file.editor.take_asks() {
+                match (ask, &file.buffer) {
+                    (Ask::Format, Ok(buffer)) => {
+                        self.lsp
+                            .format(path, buffer.selection(), buffer.indent_unit())
+                    }
+                    (Ask::Actions(start, end), _) => self.lsp.code_actions(path, start, end),
+                    (Ask::OrganizeImports, _) => self.lsp.organize_imports(path),
+                    (Ask::Run(action), _) => self.lsp.run_action(path, action),
+                    (Ask::Format, Err(_)) => {}
+                }
             }
             if let Some(pos) = file.editor.take_completion_request() {
                 self.lsp.complete(path, pos);

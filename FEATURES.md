@@ -171,6 +171,19 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   moved or deleted too; the tab of a moved file follows it and the tab of a deleted one
   closes. When the server refuses, its reason shows in the box so the name can be
   corrected.
+- **Quick fixes.** Alt+Enter asks the language server what it can do at the cursor, or with
+  the selection, giving it the problems found there, and lists the fixes under the cursor
+  with the one the server prefers first. Up and Down choose, Enter or a click runs the
+  choice and Esc closes the list. A fix changes open files as one step that undo brings back
+  and files that aren't open on disk, like a rename, and runs the server's own command when
+  it has one, taking the edits the server then sends. Fixes the server fills in only when
+  chosen are asked for then.
+- **Reformat and organize imports.** Cmd+Alt+L has the language server format the selection,
+  or the whole file when nothing is selected or the server formats only whole files, with
+  tabs when the file is indented with tabs and four spaces otherwise. Ctrl+Alt+O organizes
+  the imports of the file. The cursor stays where it was, and an edit typed while the server
+  was still formatting wins. When there is nothing to do, or the server refuses, a short
+  note under the cursor says so until the cursor moves.
 
 | Key                           | Action                                  |
 |-------------------------------|-----------------------------------------|
@@ -185,6 +198,9 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
 | Ctrl+Space                    | Complete the code at the cursor         |
 | Alt+F7                        | Find the usages                         |
 | Shift+F6                      | Rename                                  |
+| Alt+Enter                     | Quick fixes                             |
+| Cmd+Alt+L                     | Reformat the code                       |
+| Ctrl+Alt+O                    | Organize the imports                    |
 | Shift Shift / Cmd+Shift+F     | Search in files                         |
 | Ctrl Ctrl                     | Quick chat with an agent                |
 | Cmd+S                         | Save now                                |

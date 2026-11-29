@@ -27,6 +27,10 @@ pub enum Message {
         method: String,
         params: Value,
     },
+    Request {
+        id: Value,
+        params: Value,
+    },
 }
 
 struct Progress {
@@ -44,6 +48,7 @@ pub struct Server {
     ready: bool,
     waiting: Vec<Value>,
     progress: Vec<Progress>,
+    pub capabilities: Value,
     pub encoding: Encoding,
     pub stopped: bool,
 }
@@ -127,6 +132,7 @@ impl Server {
             ready: false,
             waiting: Vec::new(),
             progress: Vec::new(),
+            capabilities: Value::Null,
             encoding: Encoding::Utf16,
             stopped: false,
         }
@@ -156,6 +162,17 @@ impl Server {
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         id
+    }
+
+    pub fn supports(&self, capability: &str) -> bool {
+        let held = &self.capabilities[capability];
+        held.is_object() || *held == true
+    }
+
+    pub fn respond(&mut self, id: Value, result: Value) {
+        let _ = self
+            .outgoing
+            .send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
 
     pub fn notify(&mut self, method: &str, params: Value) {
@@ -189,6 +206,9 @@ impl Server {
         let method = message["method"].as_str().map(str::to_string);
         let params = message["params"].take();
         match (message.get("id").cloned(), method) {
+            (Some(id), Some(method)) if method == "workspace/applyEdit" => {
+                Some(Message::Request { id, params })
+            }
             (Some(id), Some(method)) => {
                 let result = match method.as_str() {
                     "workspace/configuration" => Value::Array(
@@ -198,9 +218,7 @@ impl Server {
                     ),
                     _ => Value::Null,
                 };
-                let _ = self
-                    .outgoing
-                    .send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                self.respond(id, result);
                 None
             }
             (Some(id), None) => {
@@ -223,7 +241,8 @@ impl Server {
     }
 
     fn initialized(&mut self, result: &Value) {
-        if result["capabilities"]["positionEncoding"] == "utf-32" {
+        self.capabilities = result["capabilities"].clone();
+        if self.capabilities["positionEncoding"] == "utf-32" {
             self.encoding = Encoding::Utf32;
         }
         self.ready = true;
@@ -280,6 +299,8 @@ fn initialize_params(root: &Path) -> Value {
             "general": {"positionEncodings": ["utf-32", "utf-16"]},
             "window": {"workDoneProgress": true},
             "workspace": {
+                "applyEdit": true,
+                "executeCommand": {},
                 "configuration": true,
                 "workspaceFolders": true,
                 "workspaceEdit": {
@@ -295,6 +316,18 @@ fn initialize_params(root: &Path) -> Value {
                 "definition": {"linkSupport": true},
                 "references": {},
                 "rename": {},
+                "formatting": {},
+                "rangeFormatting": {},
+                "codeAction": {
+                    "codeActionLiteralSupport": {"codeActionKind": {"valueSet": [
+                        "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                        "refactor.rewrite", "source", "source.organizeImports"
+                    ]}},
+                    "isPreferredSupport": true,
+                    "disabledSupport": true,
+                    "dataSupport": true,
+                    "resolveSupport": {"properties": ["edit"]}
+                },
                 "completion": {
                     "completionItem": {
                         "snippetSupport": true,

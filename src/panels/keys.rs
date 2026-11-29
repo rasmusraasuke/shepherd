@@ -31,6 +31,9 @@ const SECTIONS: [(&str, &[(&str, &str)]); 4] = [
             ("Find the usages", "⌥F7"),
             ("Rename", "⇧F6"),
             ("Complete the code", "⌃Space"),
+            ("Quick fixes", "⌥Enter"),
+            ("Reformat the code", "⌘⌥L"),
+            ("Organize the imports", "⌃⌥O"),
         ],
     ),
     (

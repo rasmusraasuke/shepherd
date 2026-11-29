@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod buffer;
 pub mod code;
 pub mod completion;
@@ -17,6 +18,7 @@ use eframe::egui::{
     self, Color32, Event, EventFilter, Galley, ImeEvent, Key, Modifiers, Sense, Vec2,
 };
 
+use actions::Actions;
 use buffer::{Buffer, Move, Pos};
 use code::CodeStyle;
 use completion::{Choice, Completions};
@@ -25,7 +27,7 @@ use markdown::Block;
 use rename::Rename;
 
 use crate::git::{Commit, Hunk, LineKind, commit_times};
-use crate::lsp::{Diagnostic, Severity};
+use crate::lsp::{Action, Diagnostic, Severity};
 use crate::ui::theme;
 
 const HOVER_DELAY: f64 = 0.5;
@@ -53,6 +55,15 @@ pub struct Editor {
     completion_request: Option<Pos>,
     rename: Option<Rename>,
     rename_request: Option<(Pos, String)>,
+    actions: Option<Actions>,
+    asks: Vec<Ask>,
+}
+
+pub enum Ask {
+    Format,
+    Actions(Pos, Pos),
+    OrganizeImports,
+    Run(serde_json::Value),
 }
 
 struct Hover {
@@ -632,6 +643,52 @@ impl Editor {
         }
     }
 
+    pub fn take_asks(&mut self) -> Vec<Ask> {
+        std::mem::take(&mut self.asks)
+    }
+
+    pub fn set_actions(&mut self, pos: Pos, items: Vec<Action>) {
+        if let Some(actions) = &mut self.actions {
+            actions.set(pos, items);
+        }
+    }
+
+    pub fn failed(&mut self, message: String) {
+        self.actions = Some(Actions::note(message));
+    }
+
+    fn ask_language_server(&mut self, ui: &egui::Ui, buffer: &Buffer) -> bool {
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::L)) {
+            self.asks.push(Ask::Format);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::O)) {
+            self.asks.push(Ask::OrganizeImports);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Enter)) {
+            let cursor = buffer.cursor();
+            let (start, end) = buffer.selection().unwrap_or((cursor, cursor));
+            self.completions = None;
+            self.actions = Some(Actions::asked(start, cursor, buffer.revision()));
+            self.asks.push(Ask::Actions(start, end));
+        }
+        match self
+            .actions
+            .as_mut()
+            .map_or(actions::Choice::None, |actions| actions.keys(ui))
+        {
+            actions::Choice::Run(item) => {
+                self.actions = None;
+                self.asks.push(Ask::Run(item));
+                true
+            }
+            actions::Choice::Close => {
+                self.actions = None;
+                true
+            }
+            actions::Choice::None => false,
+        }
+    }
+
     pub fn take_completion_request(&mut self) -> Option<Pos> {
         self.completion_request.take()
     }
@@ -1135,11 +1192,13 @@ impl Editor {
         if took_focus {
             response.request_focus();
         }
-        let completion_popup = self
-            .completions
-            .as_ref()
-            .and_then(|completions| completions.rect);
-        let on_popup = completion_popup.is_some_and(|popup| {
+        let popups = [
+            self.completions
+                .as_ref()
+                .and_then(|completions| completions.rect),
+            self.actions.as_ref().and_then(|actions| actions.rect),
+        ];
+        let on_popup = popups.iter().flatten().any(|popup| {
             ui.input(|i| i.pointer.interact_pos())
                 .is_some_and(|pointer| popup.contains(pointer))
         });
@@ -1152,7 +1211,7 @@ impl Editor {
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
-                escape: completion_popup.is_some(),
+                escape: popups.iter().any(Option::is_some),
             };
             ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
             let before = (buffer.cursor(), buffer.revision());
@@ -1166,6 +1225,7 @@ impl Editor {
                 if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6)) {
                     self.rename = Rename::at(buffer);
                 }
+                self.scroll_to_cursor |= self.ask_language_server(ui, buffer);
                 self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
             }
             let typed = ui.input(|i| {
@@ -1185,6 +1245,12 @@ impl Editor {
             !(response.has_focus() || on_popup) || !completions.still_fits(buffer)
         }) {
             self.completions = None;
+        }
+        if self.actions.as_mut().is_some_and(|actions| {
+            !(response.has_focus() || on_popup)
+                || !actions.still_fits(buffer.cursor(), buffer.revision())
+        }) {
+            self.actions = None;
         }
         let hovered = response
             .hover_pos()
@@ -1360,6 +1426,15 @@ impl Editor {
             completions.accept(index, buffer);
             response.request_focus();
             self.scroll_to_cursor = true;
+        }
+        if let Some(item) = self
+            .actions
+            .as_mut()
+            .and_then(|actions| actions.ui(ui, response.id, cursor_rect))
+        {
+            self.actions = None;
+            self.asks.push(Ask::Run(item));
+            response.request_focus();
         }
         if let Some(rename) = &mut self.rename
             && let Some(row) = row_of(rename.start.line)

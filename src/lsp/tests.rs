@@ -25,10 +25,14 @@ impl Peer {
     }
 
     pub fn answer_initialize(&mut self) {
+        self.answer_initialize_with(json!({}));
+    }
+
+    pub fn answer_initialize_with(&mut self, capabilities: Value) {
         let initialize = self.next();
         assert_eq!(initialize["method"], "initialize");
         self.send(
-            json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {"capabilities": {}}}),
+            json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {"capabilities": capabilities}}),
         );
     }
 }
@@ -68,6 +72,16 @@ fn ready(lsp: &mut Lsp, peer: &mut Peer) {
     peer.answer_initialize();
     poll_until(lsp, |lsp| status(lsp).is_none());
     assert_eq!(peer.next()["method"], "initialized");
+}
+
+fn started_with(dir: &TempDir, capabilities: Value) -> (Lsp, Peer) {
+    let (mut lsp, mut peer) = lsp_with_peer(dir);
+    peer.answer_initialize_with(capabilities);
+    poll_until(&mut lsp, |lsp| status(lsp).is_none());
+    assert_eq!(peer.next()["method"], "initialized");
+    lsp.sync("a.kt", &Buffer::new("fun  main( ) {}\nval x = y\n"));
+    peer.next();
+    (lsp, peer)
 }
 
 fn started(dir: &TempDir) -> (Lsp, Peer) {
@@ -794,4 +808,235 @@ fn expands_snippets_choosing_the_first_place_to_type() {
         ("cost $5 ".to_string(), 8..8)
     );
     assert_eq!(expand("plain"), ("plain".to_string(), 5..5));
+}
+
+fn lsp_range(from: (u32, u32), to: (u32, u32)) -> Value {
+    json!({"start": {"line": from.0, "character": from.1}, "end": {"line": to.0, "character": to.1}})
+}
+
+fn removed(from: (u32, u32), to: (u32, u32)) -> Value {
+    json!({"range": lsp_range(from, to), "newText": ""})
+}
+
+fn removal(path: &str, from: (usize, usize), to: (usize, usize)) -> Change {
+    Change::Edit {
+        path: path.to_string(),
+        edits: vec![TextEdit {
+            start: Pos::new(from.0, from.1),
+            end: Pos::new(to.0, to.1),
+            text: String::new(),
+        }],
+    }
+}
+
+fn apply(changes: Vec<Change>) -> Event {
+    Event::Apply {
+        path: Some("a.kt".to_string()),
+        changes,
+    }
+}
+
+fn failed(message: &str) -> Event {
+    Event::Failed {
+        path: "a.kt".to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn answer(peer: &mut Peer, request: &Value, result: Value) {
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+}
+
+fn refuse(peer: &mut Peer, request: &Value, message: &str) {
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": message}}));
+}
+
+#[test]
+fn formats_the_file_or_the_selection() {
+    let dir = TempDir::new("lsp-format");
+    let (mut lsp, mut peer) = started_with(&dir, json!({"documentRangeFormattingProvider": true}));
+    lsp.format("a.kt", None, "    ");
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/formatting");
+    assert_eq!(
+        request["params"]["options"],
+        json!({"tabSize": 4, "insertSpaces": true})
+    );
+    answer(&mut peer, &request, json!([removed((0, 3), (0, 4))]));
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [apply(vec![removal("a.kt", (0, 3), (0, 4))])]
+    );
+
+    lsp.format("a.kt", Some((Pos::new(0, 0), Pos::new(1, 0))), "\t");
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/rangeFormatting");
+    assert_eq!(request["params"]["range"], lsp_range((0, 0), (1, 0)));
+    assert_eq!(request["params"]["options"]["insertSpaces"], false);
+    answer(&mut peer, &request, json!([]));
+
+    lsp.format("a.kt", None, "    ");
+    let stale = peer.next();
+    let mut buffer = Buffer::new("fun  main( ) {}\nval x = y\n");
+    buffer.type_text("x");
+    lsp.sync("a.kt", &buffer);
+    peer.next();
+    answer(&mut peer, &stale, json!([removed((0, 3), (0, 4))]));
+    lsp.format("a.kt", None, "    ");
+    let request = peer.next();
+    refuse(&mut peer, &request, "Cannot format");
+    assert_eq!(events_until(&mut lsp, 1), [failed("Cannot format")]);
+}
+
+#[test]
+fn formats_the_whole_file_when_the_server_cannot_format_a_selection() {
+    let dir = TempDir::new("lsp-format-whole");
+    let (mut lsp, mut peer) = started_with(&dir, json!({}));
+    lsp.format("a.kt", Some((Pos::new(0, 0), Pos::new(1, 0))), "    ");
+    assert_eq!(peer.next()["method"], "textDocument/formatting");
+}
+
+#[test]
+fn lists_the_quick_fixes_at_the_cursor_and_runs_them() {
+    let dir = TempDir::new("lsp-actions");
+    let (mut lsp, mut peer) = started_with(&dir, json!({}));
+    let unresolved = json!({"range": lsp_range((1, 8), (1, 9)), "severity": 1, "message": "Unresolved y", "code": 7});
+    let unused = json!({"range": lsp_range((0, 5), (0, 9)), "severity": 2, "message": "Unused"});
+    peer.send(
+        json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+            "uri": uri(&dir.path().join("a.kt")), "diagnostics": [unused, unresolved],
+        }}),
+    );
+    poll_until(&mut lsp, |lsp| lsp.problem_count() > 0);
+    lsp.code_actions("a.kt", Pos::new(1, 8), Pos::new(1, 8));
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/codeAction");
+    assert_eq!(request["params"]["range"], lsp_range((1, 8), (1, 8)));
+    assert_eq!(
+        request["params"]["context"],
+        json!({"diagnostics": [unresolved], "triggerKind": 1})
+    );
+    let import = json!({"title": "Import y", "kind": "quickfix", "edit": {"changes": {
+        uri(&dir.path().join("a.kt")): [removed((0, 3), (0, 4))],
+    }}});
+    let preferred = json!({"title": "Create y", "isPreferred": true, "command": {"title": "Create", "command": "create"}});
+    let bare = json!({"title": "Explain", "command": "explain", "arguments": [1]});
+    let disabled = json!({"title": "Inline", "disabled": {"reason": "No"}});
+    answer(
+        &mut peer,
+        &request,
+        json!([import, preferred, bare, disabled]),
+    );
+    let actions = |items: &[&Value]| -> Vec<Action> {
+        items
+            .iter()
+            .map(|item| Action {
+                title: item["title"].as_str().unwrap().to_string(),
+                item: (*item).clone(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [Event::Actions {
+            path: "a.kt".to_string(),
+            pos: Pos::new(1, 8),
+            actions: actions(&[&preferred, &import, &bare]),
+        }]
+    );
+
+    lsp.run_action("a.kt", import);
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [apply(vec![removal("a.kt", (0, 3), (0, 4))])]
+    );
+
+    lsp.run_action("a.kt", bare);
+    let request = peer.next();
+    assert_eq!(request["method"], "workspace/executeCommand");
+    assert_eq!(
+        request["params"],
+        json!({"command": "explain", "arguments": [1]})
+    );
+    refuse(&mut peer, &request, "Cannot explain");
+    assert_eq!(events_until(&mut lsp, 1), [failed("Cannot explain")]);
+
+    lsp.run_action("a.kt", preferred);
+    let request = peer.next();
+    assert_eq!(request["params"], json!({"command": "create"}));
+    peer.send(json!({"jsonrpc": "2.0", "id": 40, "method": "workspace/applyEdit", "params": {"edit": {"changes": {
+        uri(&dir.path().join("a.kt")): [removed((1, 0), (1, 4))],
+    }}}}));
+    answer(&mut peer, &request, Value::Null);
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [Event::Apply {
+            path: None,
+            changes: vec![removal("a.kt", (1, 0), (1, 4))],
+        }]
+    );
+    assert_eq!(
+        peer.next(),
+        json!({"jsonrpc": "2.0", "id": 40, "result": {"applied": true}})
+    );
+}
+
+#[test]
+fn resolves_a_quick_fix_before_running_it() {
+    let dir = TempDir::new("lsp-actions-resolve");
+    let (mut lsp, mut peer) = started_with(
+        &dir,
+        json!({"codeActionProvider": {"resolveProvider": true}}),
+    );
+    lsp.run_action("a.kt", json!({"title": "Import y", "data": 3}));
+    let request = peer.next();
+    assert_eq!(request["method"], "codeAction/resolve");
+    assert_eq!(request["params"], json!({"title": "Import y", "data": 3}));
+    answer(
+        &mut peer,
+        &request,
+        json!({"title": "Import y", "command": {"command": "imported"}, "edit": {"documentChanges": [
+            {"textDocument": {"uri": uri(&dir.path().join("a.kt")), "version": 1}, "edits": [removed((0, 3), (0, 4))]},
+        ]}}),
+    );
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [apply(vec![removal("a.kt", (0, 3), (0, 4))])]
+    );
+    assert_eq!(peer.next()["params"], json!({"command": "imported"}));
+}
+
+#[test]
+fn organizes_the_imports_of_a_file() {
+    let dir = TempDir::new("lsp-organize-imports");
+    let (mut lsp, mut peer) = started_with(&dir, json!({}));
+    lsp.organize_imports("a.kt");
+    let request = peer.next();
+    assert_eq!(request["method"], "textDocument/codeAction");
+    assert_eq!(request["params"]["range"], lsp_range((0, 0), (2, 0)));
+    assert_eq!(
+        request["params"]["context"],
+        json!({"diagnostics": [], "triggerKind": 1, "only": ["source.organizeImports"]})
+    );
+    let edit = json!({"changes": {uri(&dir.path().join("a.kt")): [removed((0, 3), (0, 4))]}});
+    answer(
+        &mut peer,
+        &request,
+        json!([
+            {"title": "Fix all", "kind": "source.fixAll", "edit": {}},
+            {"title": "Organize imports", "kind": "source.organizeImports", "edit": edit},
+        ]),
+    );
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [apply(vec![removal("a.kt", (0, 3), (0, 4))])]
+    );
+
+    lsp.organize_imports("a.kt");
+    let request = peer.next();
+    answer(&mut peer, &request, json!([]));
+    assert_eq!(
+        events_until(&mut lsp, 1),
+        [failed("Nothing to organize in the imports")]
+    );
 }

@@ -1778,6 +1778,96 @@ fn closes_the_tab_of_a_file_the_rename_deletes() {
     );
 }
 
+fn main_rs_edit(dir: &TempDir, from: u32, to: u32, text: &str) -> serde_json::Value {
+    serde_json::json!({"changes": {crate::lsp::uri(&dir.path().join("src/main.rs")): [{
+        "range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}},
+        "newText": text,
+    }]}})
+}
+
+fn main_rs_text(harness: &mut Harness<'static, App>) -> (String, Pos) {
+    let open_files = &mut harness.state_mut().content.open_files;
+    let (buffer, _) = open_files.text("src/main.rs", false).unwrap();
+    (buffer.text(), buffer.cursor())
+}
+
+fn wait_for_main_rs(harness: &mut Harness<'static, App>, text: &str) {
+    for _ in 0..200 {
+        harness.run();
+        if main_rs_text(harness).0 == text {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("src/main.rs never became {text:?}");
+}
+
+#[test]
+fn lists_quick_fixes_and_runs_the_one_chosen() {
+    use serde_json::json;
+
+    let (mut harness, dir, mut peer) = with_main_rs_at("language-server-actions", Pos::new(0, 5));
+    harness.key_press_modifiers(Modifiers::ALT, Key::Enter);
+    harness.run();
+    let request = next_message(&mut peer, "textDocument/codeAction");
+    assert_eq!(request["params"]["range"]["start"]["character"], 5);
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": [
+        {"title": "Rename to start", "edit": main_rs_edit(&dir, 3, 7, "start")},
+        {"title": "Rename to run", "edit": main_rs_edit(&dir, 3, 7, "run")},
+    ]}));
+    wait_for(&mut harness, "Rename to run");
+    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::Enter);
+    run_until(&mut harness, |harness| {
+        harness.query_by_label("Rename to run").is_none()
+    });
+    wait_for_main_rs(&mut harness, "fn run() {}\n");
+    assert_eq!(main_rs_text(&mut harness).1, Pos::new(0, 5));
+
+    harness.key_press_modifiers(Modifiers::ALT, Key::Enter);
+    harness.run();
+    let request = next_message(&mut peer, "textDocument/codeAction");
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": []}));
+    wait_for(&mut harness, "No quick fixes here");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("No quick fixes here").is_none());
+    assert_eq!(main_rs_text(&mut harness).0, "fn run() {}\n");
+}
+
+#[test]
+fn formats_the_file_and_organizes_its_imports() {
+    use serde_json::json;
+
+    let (mut harness, dir, mut peer) = with_main_rs_at("language-server-format", Pos::new(0, 9));
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::L);
+    harness.run();
+    let request = next_message(&mut peer, "textDocument/formatting");
+    assert_eq!(request["params"]["options"]["insertSpaces"], true);
+    let edits = &main_rs_edit(&dir, 0, 0, "#[test]\n")["changes"];
+    let edits = edits.as_object().unwrap().values().next().unwrap().clone();
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": edits}));
+    wait_for_main_rs(&mut harness, "#[test]\nfn main() {}\n");
+    assert_eq!(main_rs_text(&mut harness).1, Pos::new(1, 9));
+
+    harness.key_press_modifiers(Modifiers::CTRL | Modifiers::ALT, Key::O);
+    harness.run();
+    let request = next_message(&mut peer, "textDocument/codeAction");
+    assert_eq!(
+        request["params"]["context"]["only"],
+        json!(["source.organizeImports"])
+    );
+    peer.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": []}));
+    wait_for(&mut harness, "Nothing to organize in the imports");
+    harness.key_press(Key::ArrowLeft);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Nothing to organize in the imports")
+            .is_none()
+    );
+}
+
 #[test]
 fn opens_pdf_files_in_another_app() {
     let (mut harness, _dir) = harness("pdf");

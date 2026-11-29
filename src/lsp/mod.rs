@@ -147,6 +147,7 @@ pub struct Diagnostic {
     pub end: Pos,
     pub severity: Severity,
     pub message: String,
+    pub raw: Value,
 }
 
 impl Diagnostic {
@@ -185,6 +186,12 @@ pub enum OnDisk {
     Deleted = 3,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Action {
+    pub title: String,
+    pub item: Value,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Hover {
@@ -218,6 +225,19 @@ pub enum Event {
         path: String,
         changes: Result<Vec<Change>, String>,
     },
+    Actions {
+        path: String,
+        pos: Pos,
+        actions: Vec<Action>,
+    },
+    Apply {
+        path: Option<String>,
+        changes: Vec<Change>,
+    },
+    Failed {
+        path: String,
+        message: String,
+    },
 }
 
 enum Request {
@@ -243,6 +263,21 @@ enum Request {
         name: String,
     },
     Rename {
+        path: String,
+    },
+    Format {
+        path: String,
+        revision: u64,
+    },
+    Actions {
+        path: String,
+        pos: Pos,
+        organize: bool,
+    },
+    ResolveAction {
+        path: String,
+    },
+    Command {
         path: String,
     },
     Content {
@@ -322,6 +357,7 @@ pub struct Lsp {
     documents: HashMap<String, Document>,
     diagnostics: HashMap<String, Arc<Vec<Diagnostic>>>,
     stamps: Option<HashMap<String, SystemTime>>,
+    queued: Vec<Event>,
 }
 
 impl Lsp {
@@ -337,6 +373,7 @@ impl Lsp {
             documents: HashMap::new(),
             diagnostics: HashMap::new(),
             stamps: None,
+            queued: Vec::new(),
         }
     }
 
@@ -560,6 +597,116 @@ impl Lsp {
         }
     }
 
+    pub fn format(&mut self, path: &str, selection: Option<(Pos, Pos)>, indent: &str) {
+        let Some((running, document)) = self.running(path) else {
+            return;
+        };
+        let encoding = running.server.encoding;
+        let mut params = json!({
+            "textDocument": {"uri": document.uri},
+            "options": {"tabSize": 4, "insertSpaces": indent != "\t"},
+        });
+        let selection =
+            selection.filter(|_| running.server.supports("documentRangeFormattingProvider"));
+        let method = match selection {
+            Some((start, end)) => {
+                params["range"] = range(&document.lines, start, end, encoding);
+                "textDocument/rangeFormatting"
+            }
+            None => "textDocument/formatting",
+        };
+        let request = Request::Format {
+            path: path.to_string(),
+            revision: document.revision,
+        };
+        let id = running.server.request(method, params);
+        running.pending.insert(id, request);
+    }
+
+    pub fn code_actions(&mut self, path: &str, start: Pos, end: Pos) {
+        self.ask_actions(path, start, end, false);
+    }
+
+    pub fn organize_imports(&mut self, path: &str) {
+        let end = self.documents.get(path).map_or(Pos::default(), |document| {
+            let last = document.lines.len().saturating_sub(1);
+            Pos::new(
+                last,
+                document
+                    .lines
+                    .get(last)
+                    .map_or(0, |line| line.chars().count()),
+            )
+        });
+        self.ask_actions(path, Pos::default(), end, true);
+    }
+
+    fn ask_actions(&mut self, path: &str, start: Pos, end: Pos, organize: bool) {
+        let diagnostics: Vec<Value> = self
+            .diagnostics
+            .get(path)
+            .into_iter()
+            .flat_map(|all| all.iter())
+            .filter(|diagnostic| !organize && diagnostic.start <= end && start <= diagnostic.end)
+            .map(|diagnostic| diagnostic.raw.clone())
+            .collect();
+        let Some((running, document)) = self.running(path) else {
+            return;
+        };
+        let mut context = json!({"diagnostics": diagnostics, "triggerKind": 1});
+        if organize {
+            context["only"] = json!([ORGANIZE_IMPORTS]);
+        }
+        let params = json!({
+            "textDocument": {"uri": document.uri},
+            "range": range(&document.lines, start, end, running.server.encoding),
+            "context": context,
+        });
+        let request = Request::Actions {
+            path: path.to_string(),
+            pos: start,
+            organize,
+        };
+        let id = running.server.request("textDocument/codeAction", params);
+        running.pending.insert(id, request);
+    }
+
+    pub fn run_action(&mut self, path: &str, action: Value) {
+        let Some((running, _)) = self.running(path) else {
+            return;
+        };
+        if action["command"].is_string() {
+            execute(running, path, &action);
+        } else if action["edit"].is_null()
+            && running.server.capabilities["codeActionProvider"]["resolveProvider"] == true
+        {
+            let id = running.server.request("codeAction/resolve", action);
+            let request = Request::ResolveAction {
+                path: path.to_string(),
+            };
+            running.pending.insert(id, request);
+        } else {
+            self.perform(path, &action);
+        }
+    }
+
+    fn perform(&mut self, path: &str, action: &Value) {
+        let Some((running, _)) = self.running(path) else {
+            return;
+        };
+        let encoding = running.server.encoding;
+        if action["command"].is_object() {
+            execute(running, path, &action["command"]);
+        }
+        if action["edit"].is_object() {
+            let changes = self.workspace_changes(&action["edit"], encoding);
+            self.queued.push(Event::Apply {
+                path: Some(path.to_string()),
+                changes,
+            });
+        }
+    }
+
     pub fn complete(&mut self, path: &str, pos: Pos) {
         let request = Request::Completion {
             path: path.to_string(),
@@ -589,6 +736,10 @@ impl Lsp {
         let mut completed = Vec::new();
         let mut usages = Vec::new();
         let mut renamed = Vec::new();
+        let mut formatted = Vec::new();
+        let mut actions = Vec::new();
+        let mut resolved = Vec::new();
+        let mut applied = Vec::new();
         if let Some((ctx, installer)) = &self.start {
             for slot in self.servers.values_mut() {
                 let Slot::Finding { found, .. } = slot else {
@@ -660,6 +811,22 @@ impl Lsp {
                         Some(Request::Rename { path }) => {
                             renamed.push((path, result, error, encoding));
                         }
+                        Some(Request::Format { path, revision }) => {
+                            formatted.push((path, revision, result, error, encoding));
+                        }
+                        Some(Request::Actions {
+                            path,
+                            pos,
+                            organize,
+                        }) => actions.push((path, pos, organize, result, error)),
+                        Some(Request::ResolveAction { path }) => {
+                            resolved.push((path, result, error));
+                        }
+                        Some(Request::Command { path }) => {
+                            if let Some(message) = error {
+                                events.push(Event::Failed { path, message });
+                            }
+                        }
                         Some(Request::Content { uri, range }) => {
                             if let Some(text) = result["text"].as_str() {
                                 contents.push((*language, uri, range, text.to_string(), encoding));
@@ -673,6 +840,10 @@ impl Lsp {
                         published.push((params, encoding));
                     }
                     Message::Notification { .. } => {}
+                    Message::Request { id, params } => {
+                        running.server.respond(id, json!({"applied": true}));
+                        applied.push((params, encoding));
+                    }
                 }
             }
         }
@@ -715,6 +886,64 @@ impl Lsp {
             };
             events.push(Event::Renamed { path, changes });
         }
+        for (path, revision, result, error, encoding) in formatted {
+            if let Some(message) = error {
+                events.push(Event::Failed { path, message });
+            } else if self
+                .documents
+                .get(&path)
+                .is_some_and(|document| document.revision == revision)
+            {
+                let edits = text_edits(&result, &self.lines_of(&path), encoding);
+                if !edits.is_empty() {
+                    events.push(Event::Apply {
+                        path: Some(path.clone()),
+                        changes: vec![Change::Edit { path, edits }],
+                    });
+                }
+            }
+        }
+        for (path, pos, organize, result, error) in actions {
+            let found: Vec<Value> = result
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|action| action["disabled"].is_null())
+                .filter(|action| {
+                    !organize
+                        || action["kind"]
+                            .as_str()
+                            .is_some_and(|kind| kind.starts_with(ORGANIZE_IMPORTS))
+                })
+                .cloned()
+                .collect();
+            match (error, organize, found.first()) {
+                (Some(message), _, _) => events.push(Event::Failed { path, message }),
+                (None, true, Some(action)) => self.run_action(&path, action.clone()),
+                (None, true, None) => events.push(Event::Failed {
+                    path,
+                    message: "Nothing to organize in the imports".to_string(),
+                }),
+                (None, false, _) => events.push(Event::Actions {
+                    path,
+                    pos,
+                    actions: listed(found),
+                }),
+            }
+        }
+        for (path, result, error) in resolved {
+            match error {
+                Some(message) => events.push(Event::Failed { path, message }),
+                None => self.perform(&path, &result),
+            }
+        }
+        for (params, encoding) in applied {
+            let changes = self.workspace_changes(&params["edit"], encoding);
+            events.push(Event::Apply {
+                path: None,
+                changes,
+            });
+        }
         for (language, uri, range, text, encoding) in contents {
             if let Some(path) = self.keep_source(language, uri, &text) {
                 events.push(self.definition_event(path, &range, encoding));
@@ -725,6 +954,7 @@ impl Lsp {
                 events.push(self.definition_event(path, &range, encoding));
             }
         }
+        events.append(&mut self.queued);
         events
     }
 
@@ -949,6 +1179,36 @@ fn ask_at(
     running.pending.insert(id, request);
 }
 
+fn execute(running: &mut Running, path: &str, command: &Value) {
+    let mut params = json!({"command": command["command"]});
+    if !command["arguments"].is_null() {
+        params["arguments"] = command["arguments"].clone();
+    }
+    let id = running.server.request("workspace/executeCommand", params);
+    let request = Request::Command {
+        path: path.to_string(),
+    };
+    running.pending.insert(id, request);
+}
+
+fn listed(found: Vec<Value>) -> Vec<Action> {
+    let mut actions: Vec<Action> = found
+        .into_iter()
+        .filter_map(|item| {
+            Some(Action {
+                title: item["title"].as_str()?.to_string(),
+                item,
+            })
+        })
+        .collect();
+    actions.sort_by_key(|action| action.item["isPreferred"] != true);
+    actions
+}
+
+fn range(lines: &[String], start: Pos, end: Pos, encoding: Encoding) -> Value {
+    json!({"start": to_lsp(lines, start, encoding), "end": to_lsp(lines, end, encoding)})
+}
+
 fn ask_usages(running: &mut Running, document: &Document, path: &str, pos: Pos) {
     let line = document.lines.get(pos.line).map_or("", String::as_str);
     let request = Request::Usages {
@@ -982,6 +1242,8 @@ fn find(language: &'static Language, installer: &Installer, ctx: &egui::Context)
     });
     Slot::Finding { found, progress }
 }
+
+const ORGANIZE_IMPORTS: &str = "source.organizeImports";
 
 const UNRESERVED: &[u8] = b"-._~/";
 
@@ -1061,6 +1323,7 @@ fn diagnostic(value: &Value, lines: &[String], encoding: Encoding) -> Option<Dia
         end: from_lsp(lines, &value["range"]["end"], encoding),
         severity,
         message: value["message"].as_str()?.to_string(),
+        raw: value.clone(),
     })
 }
 

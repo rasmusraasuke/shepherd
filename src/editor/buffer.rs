@@ -502,7 +502,7 @@ impl Buffer {
         Pos::new(from.line, from.col + end)
     }
 
-    fn indent_unit(&self) -> &'static str {
+    pub fn indent_unit(&self) -> &'static str {
         if self.lines.iter().any(|line| line.starts_with('\t')) {
             "\t"
         } else {
