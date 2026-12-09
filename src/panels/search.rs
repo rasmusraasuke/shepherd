@@ -331,8 +331,9 @@ impl ProjectSearch {
             ctx.clone(),
         );
         thread::spawn(move || {
-            let _ = sender.send(search(&root, &files, &query, &stop));
-            ctx.request_repaint();
+            if sender.send(search(&root, &files, &query, &stop)).is_ok() {
+                ctx.request_repaint();
+            }
         });
         self.running = Some((receiver, cancel));
     }

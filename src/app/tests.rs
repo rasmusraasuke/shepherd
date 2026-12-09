@@ -368,13 +368,23 @@ fn resolves_a_conflict_in_the_review_and_continues_the_merge() {
 
 fn wait_for(harness: &mut Harness<'_, App>, label: &str) {
     for _ in 0..200 {
-        harness.run();
+        let _ = harness.run_ok();
         if harness.query_by_label(label).is_some() {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("{label:?} didn't show up");
+}
+
+fn settles(harness: &mut Harness<'_, App>) {
+    for _ in 0..200 {
+        if harness.try_run().is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the ui never settled");
 }
 
 fn wait_for_folds(harness: &mut Harness<'_, App>) -> usize {
@@ -927,6 +937,7 @@ fn searches_the_project_and_opens_a_place_found() {
         Some("Readme")
     );
     wait_for(&mut harness, "1 found in 1 file");
+    settles(&mut harness);
 
     let search_for = |harness: &mut Harness<'_, App>, query: &str, expected: &str| {
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -1673,9 +1684,10 @@ fn edit_of(dir: &TempDir, path: &str, from: u32, to: u32) -> serde_json::Value {
 
 fn wait_until_renamed(harness: &mut Harness<'static, App>) {
     run_until(harness, |harness| {
-        harness
-            .query_by_label("Enter to rename, Esc to cancel")
-            .is_none()
+        harness.query_by_label("Renaming…").is_none()
+            && harness
+                .query_by_label("Enter to rename, Esc to cancel")
+                .is_none()
     });
 }
 
