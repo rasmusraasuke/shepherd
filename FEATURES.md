@@ -122,7 +122,9 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
 - **Syntax highlighting.** Kotlin, Java, Rust, JavaScript, TypeScript, Python, Go, JSON,
   shell scripts, TOML, YAML, HTML, CSS, XML and SVG, SQL, Svelte and Dockerfiles (also
   `Dockerfile.dev`, `app.dockerfile` and `Containerfile`) are highlighted, in colors close to
-  IntelliJ's. The code inside HTML and Svelte files is highlighted in its own language:
+  IntelliJ's. Kotlin is read with a grammar that knows its recent syntax, including
+  multi-dollar strings such as `$$"$VERSION"`, so the code after them stays highlighted. The
+  code inside HTML and Svelte files is highlighted in its own language:
   `<script>` as JavaScript, or TypeScript with `lang="ts"`, `<style>` as CSS, and Svelte's
   `{…}` expressions like the script of the file. Only what changed is parsed again while typing; files over 2 MB are left plain.
 - **Language servers.** Opening a file of a language with a language server starts the

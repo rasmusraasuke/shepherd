@@ -35,7 +35,7 @@ macro_rules! define {
 static DEFINITIONS: [Definition; 18] = [
     define!(
         &["kt", "kts"],
-        tree_sitter_kotlin_ng::LANGUAGE,
+        brokk_tree_sitter_kotlin::LANGUAGE,
         include_str!("../../queries/kotlin.scm")
     ),
     define!(
@@ -686,8 +686,7 @@ mod tests {
                 "args.=embedded",
                 "size=property",
                 "}=punctuation.special",
-                "\\n=string.escape",
-                "\"=string",
+                "\\n\"=string",
                 "// done=comment"
             ]
         );
@@ -912,6 +911,25 @@ mod tests {
             highlighter.spans(all.clone()).to_vec(),
             fresh.spans(all).to_vec()
         );
+    }
+
+    #[test]
+    fn parses_multi_dollar_strings_and_the_code_after_them() {
+        let (mut highlighter, lines) = highlighted(
+            "a.kt",
+            "val version = Config.optional(\"VERSION\") ?: $$\"$VERSION\"\nval env = Config.optional(\"ENV\", \"dev\")\nfun main() {}\n",
+        );
+        assert!(!highlighter.tree.as_ref().unwrap().root_node().has_error());
+        let found = |highlighter: &mut Highlighter, line: usize| {
+            names(highlighter, &lines, line)
+                .into_iter()
+                .map(|(text, name)| format!("{text}={name}"))
+                .collect::<Vec<_>>()
+        };
+        assert!(found(&mut highlighter, 0).contains(&"$$\"$VERSION\"=string".to_string()));
+        assert!(found(&mut highlighter, 1).contains(&"val=keyword".to_string()));
+        assert!(found(&mut highlighter, 2).contains(&"fun=keyword".to_string()));
+        assert!(found(&mut highlighter, 2).contains(&"main=function".to_string()));
     }
 
     #[test]

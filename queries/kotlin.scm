@@ -1,53 +1,62 @@
-; Highlights for tree-sitter-kotlin-ng, which doesn't ship any.
+; Highlights for tree-sitter-kotlin, which follows fwcd's node names.
 ; When patterns capture the same node, the first one wins.
 
 (line_comment) @comment
-(block_comment) @comment
-(shebang) @comment
+(multiline_comment) @comment
+(shebang_line) @comment
 
 (string_literal) @string
-(multiline_string_literal) @string
 (character_literal) @string
-(escape_sequence) @string.escape
-; the code inside "${...}" is code again
-(interpolation) @embedded
-(interpolation ["$" "${" "}"] @punctuation.special)
+(character_escape_seq) @string.escape
+(interpolation_identifier_start) @punctuation.special
+(interpolated_identifier) @embedded
+(interpolation_expression_start) @punctuation.special
+(interpolated_expression) @embedded
+(interpolation_expression_end) @punctuation.special
 
-(number_literal) @number
-(float_literal) @number
-((identifier) @constant.builtin
-  (#any-of? @constant.builtin "true" "false" "null"))
+(integer_literal) @number
+(long_literal) @number
+(hex_literal) @number
+(bin_literal) @number
+(unsigned_literal) @number
+(real_literal) @number
+(boolean_literal) @constant.builtin
+(null_literal) @constant.builtin
 
 (annotation "@" @attribute)
-(annotation (user_type (identifier) @attribute))
-(annotation (constructor_invocation (user_type (identifier) @attribute)))
+(annotation (user_type (type_identifier) @attribute))
+(annotation (constructor_invocation (user_type (type_identifier) @attribute)))
+(file_annotation "@" @attribute)
+(file_annotation (user_type (type_identifier) @attribute))
 (label) @label
 
-(function_declaration name: (identifier) @function)
-(call_expression (identifier) @function.call)
-(call_expression (navigation_expression (identifier) @function.call .))
+(function_declaration (simple_identifier) @function)
+(call_expression . (simple_identifier) @function.call)
+(call_expression (navigation_expression (navigation_suffix (simple_identifier) @function.call) .))
 
-(class_declaration name: (identifier) @type)
-(object_declaration name: (identifier) @type)
-(type_alias type: (identifier) @type)
-(user_type (identifier) @type)
-(enum_entry (identifier) @constant)
+(type_identifier) @type
+(enum_entry (simple_identifier) @constant)
+(navigation_suffix (simple_identifier) @property)
 
-(parameter (identifier) @variable.parameter)
-(navigation_expression (identifier) @property .)
+(parameter (simple_identifier) @variable.parameter)
+(parameter_with_optional_type (simple_identifier) @variable.parameter)
 
 (this_expression) @variable.builtin
 (super_expression) @variable.builtin
 
 [
-  "package" "import" "class" "interface" "fun" "object" "val" "var" "typealias"
-  "constructor" "by" "companion" "init" "this" "super"
+  (class_modifier) (member_modifier) (function_modifier) (property_modifier)
+  (platform_modifier) (variance_modifier) (parameter_modifier) (visibility_modifier)
+  (reification_modifier) (inheritance_modifier)
+] @keyword
+
+[
+  "package" "import" "class" "interface" "object" "val" "var" "typealias" "fun"
+  "constructor" "by" "companion" "init" "this" "super" "where" "out"
   "if" "else" "when" "try" "catch" "finally" "for" "do" "while" "throw" "return"
-  "as" "as?" "is" "!is" "in" "!in" "out" "where"
-  "get" "set" "field" "file" "property" "receiver" "param" "setparam" "delegate" "dynamic"
+  "break" "continue" "as" "is" "in" "get" "set" "field"
   "abstract" "final" "open" "sealed" "data" "enum" "inner" "annotation" "value"
   "inline" "infix" "operator" "suspend" "tailrec" "external" "override" "lateinit"
-  "const" "vararg" "noinline" "crossinline"
+  "const" "vararg" "noinline" "crossinline" "dynamic"
   "public" "private" "protected" "internal" "expect" "actual"
-  "return@" "this@" "super@"
 ] @keyword
