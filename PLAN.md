@@ -24,26 +24,10 @@ around that loop.
 
 ## Where we are
 
-Milestones 1 to 12 are done and FEATURES.md describes what they brought. Milestone 13 has
-begun: language servers start on their own for the files opened, show their diagnostics and
-hover information with its code highlighted, go to definitions, find usages, rename, complete
-code with its imports, offer quick fixes, format code and organize imports, hear about files
-changed on disk, and give their diagnostics to agents through
-`shepherd ctl diagnostics`; the servers are installed on their own when they are missing. The
-review has that intelligence too: it underlines the problems of the lines it shows and goes to
-definitions and finds usages from them. Selection by syntax node, the outline and indentation
-from the syntax tree are there as well. What is left of it is below.
+Milestones 1 to 13 are done and FEATURES.md describes what they brought. Milestone 14 is
+next, and it is below.
 
 ## Milestones
-
-### 13. Comfortable Kotlin editing
-
-The step that lets IntelliJ be closed for good.
-
-- Structural editing helpers from the syntax tree: folding
-- Other languages come for free where a language server exists
-
-Done when: a day of Kotlin work happens here without missing IntelliJ.
 
 ### 14. Run configurations
 

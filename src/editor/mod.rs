@@ -9,7 +9,7 @@ pub mod markdown;
 pub mod outline;
 pub mod rename;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use actions::Actions;
 use buffer::{Buffer, Move, Pos};
 use code::CodeStyle;
 use completion::{Choice, Completions};
-use highlight::Highlighter;
+use highlight::{Fold, Highlighter};
 use markdown::Block;
 use outline::{Outcome, Outline};
 use rename::Rename;
@@ -61,6 +61,8 @@ pub struct Editor {
     rename_request: Option<(Pos, String)>,
     actions: Option<Actions>,
     outline: Option<Outline>,
+    folded: HashSet<usize>,
+    folds_for: Option<((u64, usize), Vec<Fold>)>,
     asks: Vec<Ask>,
 }
 
@@ -92,6 +94,27 @@ pub struct Rows {
     pub of_line: Vec<Option<usize>>,
     pub lines: Vec<Option<usize>>,
     pub marks: HashMap<usize, (Vec<Range<usize>>, Color32)>,
+}
+
+fn folded_rows(foldable: &[Fold], folded: &HashSet<usize>, line_count: usize) -> Rows {
+    let hidden: HashSet<usize> = foldable
+        .iter()
+        .filter(|fold| folded.contains(&fold.start))
+        .flat_map(|fold| fold.hidden.clone())
+        .collect();
+    let mut rows = Rows {
+        of_line: vec![None; line_count],
+        lines: Vec::new(),
+        marks: HashMap::new(),
+    };
+    for line in 0..line_count {
+        if hidden.contains(&line) {
+            continue;
+        }
+        rows.of_line[line] = Some(rows.lines.len());
+        rows.lines.push(Some(line));
+    }
+    rows
 }
 
 #[derive(Default)]
@@ -809,7 +832,7 @@ impl Editor {
         ui: &mut egui::Ui,
         id_salt: &str,
         buffer: &mut Buffer,
-        highlighter: Option<&mut Highlighter>,
+        mut highlighter: Option<&mut Highlighter>,
         blame: Option<&[Commit]>,
         changes: &[Hunk],
         blame_on: bool,
@@ -833,6 +856,43 @@ impl Editor {
         let code_x = blame_width + number_width + style.digit_width * 2.0;
         let width = code_x + style.digit_width * (self.longest_line(buffer) + 2) as f32;
         let line_count = buffer.lines().len();
+        let mut opening = false;
+        if highlighter.is_some() {
+            let key = (buffer.revision(), line_count);
+            if self
+                .folds_for
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != key)
+            {
+                opening = self.folds_for.is_none();
+                let highlighter = highlighter.as_deref_mut().expect("a highlighter");
+                highlighter.update(buffer);
+                self.folds_for = Some((key, highlighter.folds()));
+            }
+        }
+        let foldable = self
+            .folds_for
+            .as_ref()
+            .map(|(_, folds)| folds.clone())
+            .unwrap_or_default();
+        self.folded
+            .retain(|start| foldable.iter().any(|fold| fold.start == *start));
+        if opening {
+            self.folded.extend(
+                foldable
+                    .iter()
+                    .filter(|fold| fold.imports)
+                    .map(|fold| fold.start),
+            );
+        }
+        let cursor_line = buffer.cursor().line;
+        self.folded.retain(|start| {
+            !foldable
+                .iter()
+                .any(|fold| fold.start == *start && fold.hidden.contains(&cursor_line))
+        });
+        let rows = folded_rows(&foldable, &self.folded, line_count);
+        let folded = rows.lines.len() != line_count;
         let markers = markers(changes, line_count);
         let palette = theme::palette(ui.visuals().dark_mode);
         let view = ui.max_rect().shrink(4.0);
@@ -841,13 +901,14 @@ impl Editor {
         let max_width = (view.width() - 32.0).clamp(280.0, 900.0);
         let mut clicked_change = None;
         let mut hovered_change = None;
+        let mut toggled = None;
         let mut change_id = self.change_id;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::both()
             .id_salt(id_salt)
             .auto_shrink(false)
             .show_viewport(ui, |ui, viewport| {
-                let size = Vec2::new(width, style.row_height * buffer.lines().len() as f32)
+                let size = Vec2::new(width, style.row_height * rows.lines.len() as f32)
                     .max(ui.available_size());
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 let visible = viewport.translate(rect.min.to_vec2());
@@ -859,7 +920,7 @@ impl Editor {
                     rect,
                     visible,
                     code_x,
-                    None,
+                    folded.then_some(&rows),
                 );
                 response.context_menu(|ui| {
                     let label = if blame_on {
@@ -894,13 +955,31 @@ impl Editor {
                 }
                 let first = (viewport.top() / style.row_height) as usize;
                 let last =
-                    ((viewport.bottom() / style.row_height) as usize + 1).min(buffer.lines().len());
+                    ((viewport.bottom() / style.row_height) as usize + 1).min(rows.lines.len());
                 let blame_font =
                     egui::FontId::new((style.font.size * 0.82).max(9.0), style.font.family.clone());
                 let accent = palette.accent;
                 let times = blame.map(commit_times).unwrap_or_default();
-                for line in first.min(last)..last {
-                    let y = rect.top() + style.row_height * line as f32;
+                for row in first.min(last)..last {
+                    let Some(line) = rows.lines[row] else {
+                        continue;
+                    };
+                    let y = rect.top() + style.row_height * row as f32;
+                    if foldable.iter().any(|fold| fold.start == line) {
+                        let mark = egui::Rect::from_min_size(
+                            egui::pos2(visible.left() + blame_width + style.digit_width * 0.05, y),
+                            Vec2::new(style.digit_width * 0.9, style.row_height),
+                        );
+                        if fold_mark_ui(
+                            ui,
+                            mark,
+                            self.folded.contains(&line),
+                            line,
+                            response.id.with(("fold", line)),
+                        ) {
+                            toggled = Some(line);
+                        }
+                    }
                     if let Some(commit) = blame
                         .and_then(|lines| lines.get(line))
                         .filter(|commit| !commit.short.is_empty())
@@ -972,9 +1051,13 @@ impl Editor {
                         marker_response.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label)
                         });
+                        let start = hunk_start(hunk, line_count);
                         let anchor = egui::pos2(
                             hit.left(),
-                            rect.top() + style.row_height * hunk_start(hunk, line_count) as f32,
+                            rect.top()
+                                + style.row_height
+                                    * rows.of_line.get(start).copied().flatten().unwrap_or(row)
+                                        as f32,
                         );
                         if marker_response.clicked() {
                             change_id += 1;
@@ -992,6 +1075,18 @@ impl Editor {
             });
         let opened = clicked_change.is_some();
         self.change_id = change_id;
+        if let Some(start) = toggled
+            && !self.folded.remove(&start)
+        {
+            self.folded.insert(start);
+            let hidden = foldable
+                .iter()
+                .find(|fold| fold.start == start)
+                .is_some_and(|fold| fold.hidden.contains(&buffer.cursor().line));
+            if hidden {
+                buffer.set_cursor(Pos::new(start, 0), false);
+            }
+        }
         if let Some(change) = clicked_change {
             self.open_change = Some(change);
         }
@@ -1594,6 +1689,42 @@ fn severity_color(ui: &egui::Ui, severity: Severity) -> Color32 {
     }
 }
 
+fn fold_mark_ui(ui: &egui::Ui, rect: egui::Rect, folded: bool, line: usize, id: egui::Id) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    let label = if folded {
+        format!("Unfold line {}", line + 1)
+    } else {
+        format!("Fold line {}", line + 1)
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+    let color = if response.hovered() {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.7)
+    };
+    let center = rect.center();
+    let radius = rect.height() * 0.22;
+    let points = if folded {
+        vec![
+            center + Vec2::new(-radius * 0.5, -radius),
+            center + Vec2::new(radius * 0.6, 0.0),
+            center + Vec2::new(-radius * 0.5, radius),
+        ]
+    } else {
+        vec![
+            center + Vec2::new(-radius, -radius * 0.5),
+            center + Vec2::new(radius, -radius * 0.5),
+            center + Vec2::new(0.0, radius * 0.6),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+    response.on_hover_text(&label).clicked()
+}
+
 fn squiggle(painter: &egui::Painter, left: f32, right: f32, y: f32, color: Color32) {
     let mut points = Vec::new();
     let mut x = left;
@@ -1910,6 +2041,64 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label("fun main()").is_none());
         assert_eq!(harness.state().1.cursor(), Pos::default());
+    }
+
+    #[test]
+    fn starts_with_the_imports_folded_and_leaves_them_alone_after_an_edit() {
+        let mut harness = syntax_harness("import a\nimport b\nimport c\n\nfun main() {}\n");
+        harness.get_by_label("Unfold line 1").click();
+        harness.run();
+        harness.get_by_label("Fold line 1");
+
+        harness.state_mut().1.set_cursor(Pos::new(4, 0), false);
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        harness.get_by_label("Fold line 1");
+        assert!(harness.query_by_label("Unfold line 1").is_none());
+    }
+
+    #[test]
+    fn folds_and_unfolds_the_block_with_the_marker_beside_its_line_number() {
+        let mut harness = syntax_harness("fun main() {\n    go()\n}\n");
+        harness.get_by_label("Fold line 1").click();
+        harness.run();
+        harness.get_by_label("Unfold line 1");
+        assert_eq!(harness.state().1.cursor(), Pos::default());
+
+        harness.state_mut().1.set_cursor(Pos::new(1, 0), false);
+        harness.run();
+        harness.get_by_label("Fold line 1");
+    }
+
+    #[test]
+    fn hides_the_lines_of_the_folds_that_are_closed() {
+        let folds = [
+            Fold {
+                start: 0,
+                hidden: 1..3,
+                imports: false,
+            },
+            Fold {
+                start: 3,
+                hidden: 4..5,
+                imports: false,
+            },
+        ];
+        let rows = folded_rows(&folds, &HashSet::from([0]), 6);
+        assert_eq!(rows.lines, [Some(0), Some(3), Some(4), Some(5)]);
+        assert_eq!(
+            rows.of_line,
+            [Some(0), None, None, Some(1), Some(2), Some(3)]
+        );
+
+        let rows = folded_rows(&folds, &HashSet::from([0, 3]), 6);
+        assert_eq!(rows.lines, [Some(0), Some(3), Some(5)]);
+        assert_eq!(rows.of_line, [Some(0), None, None, Some(1), None, Some(2)]);
+
+        let rows = folded_rows(&folds, &HashSet::new(), 6);
+        assert_eq!(rows.lines.len(), 6);
+        assert!(rows.of_line.iter().all(Option::is_some));
     }
 
     #[test]

@@ -88,6 +88,12 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   redo. Enter keeps the indentation; Tab and Shift+Tab indent and outdent the selected lines.
 - **Selection by syntax node.** Alt+Up selects the syntax node around the cursor, then the
   node around that, and so on up to the whole file; Alt+Down steps back down the same way.
+- **Folding.** A block, a class, struct or function, a run of imports, an object or a comment
+  that spans more than a line folds from a small arrow beside its first line: the lines it
+  holds move out of the way, a closing brace stays in sight, and the arrow points right.
+  Clicking the arrow again unfolds them, and so does moving the cursor into the folded lines.
+  What can be folded comes from the syntax tree, so it follows the language of the file. A
+  file opens with its imports folded.
 - **Indentation from the syntax tree.** Enter starts the new line where the syntax tree puts
   it: inside a block one step further in than the block's first line, and after a closing
   brace at that brace's own indentation. Text without a syntax tree keeps the indentation of

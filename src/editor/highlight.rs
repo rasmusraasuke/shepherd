@@ -182,16 +182,45 @@ pub fn color(name: &str, dark: bool) -> Option<Color32> {
 
 pub type Spans = Vec<(Range<usize>, &'static str)>;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fold {
+    pub start: usize,
+    pub hidden: Range<usize>,
+    pub imports: bool,
+}
+
+fn is_foldable(kind: &str) -> bool {
+    kind == "block"
+        || kind.ends_with("_body")
+        || kind.ends_with("_block")
+        || kind.contains("comment")
+        || matches!(kind, "object" | "array" | "element")
+        || is_symbol(kind)
+}
+
+fn is_import(kind: &str) -> bool {
+    kind.contains("import") || kind == "use_declaration"
+}
+
 fn is_symbol(kind: &str) -> bool {
     kind.ends_with("_declaration")
         || kind.ends_with("_definition")
         || kind.ends_with("_item")
         || kind.ends_with("_pair")
-        || matches!(kind, "pair" | "table" | "table_array_element" | "element")
+        || matches!(
+            kind,
+            "pair" | "table" | "table_array_element" | "element" | "type_alias"
+        )
 }
 
 fn is_function(kind: &str) -> bool {
-    kind.contains("function") || kind.contains("method") || kind.contains("constructor")
+    kind.contains("function")
+        || kind.contains("method")
+        || kind.contains("constructor")
+        || matches!(
+            kind,
+            "getter" | "setter" | "anonymous_initializer" | "lambda_literal"
+        )
 }
 
 fn grammar_for(extension: &str) -> Option<&'static Grammar> {
@@ -464,16 +493,41 @@ impl Highlighter {
             );
         }
         let mut node = Self::innermost(tree.root_node(), at, at);
+        let mut inner = node;
         while node.end_byte() == at {
+            inner = node;
             node = node.parent()?;
         }
+        if node.parent().is_none() {
+            if self.pos_of(inner.start_byte()).line == pos.line {
+                return None;
+            }
+            node = inner;
+        }
         node.parent()?;
+        let indent = self.indent_of_line(pos.line);
+        while let Some(parent) = node.parent()
+            && self.pos_of(node.start_byte()).line == pos.line
+            && self.pos_of(node.start_byte()).col == indent
+            && parent.parent().is_some()
+        {
+            node = parent;
+        }
         let start = self.pos_of(node.start_byte()).line;
         let base: String = self.text[*self.line_starts.get(start)?..]
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
         Some(format!("{base}{unit}"))
+    }
+
+    fn indent_of_line(&self, line: usize) -> usize {
+        self.line_starts.get(line).map_or(0, |start| {
+            self.text[*start..]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .count()
+        })
     }
 
     pub fn symbols(&self) -> Vec<Symbol> {
@@ -483,6 +537,93 @@ impl Highlighter {
         let mut found = Vec::new();
         self.walk(tree.root_node(), 0, false, &mut found);
         found
+    }
+
+    pub fn folds(&self) -> Vec<Fold> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let mut folds: std::collections::BTreeMap<usize, Fold> = std::collections::BTreeMap::new();
+        self.walk_folds(tree.root_node(), &mut folds);
+        self.fold_imports(tree.root_node(), &mut folds);
+        folds.into_values().collect()
+    }
+
+    fn add_fold(
+        folds: &mut std::collections::BTreeMap<usize, Fold>,
+        start: usize,
+        end: usize,
+        imports: bool,
+    ) {
+        let fold = folds.entry(start).or_insert_with(|| Fold {
+            start,
+            hidden: start + 1..end,
+            imports,
+        });
+        if fold.hidden.end < end {
+            fold.hidden = start + 1..end;
+        }
+        fold.imports |= imports;
+    }
+
+    fn fold_imports(
+        &self,
+        root: tree_sitter::Node<'_>,
+        folds: &mut std::collections::BTreeMap<usize, Fold>,
+    ) {
+        let mut walker = root.walk();
+        let children: Vec<tree_sitter::Node<'_>> = root
+            .children(&mut walker)
+            .filter(|child| child.is_named())
+            .collect();
+        let mut run: Option<(usize, usize)> = None;
+        for child in children {
+            if is_import(child.kind()) {
+                let start = self.pos_of(child.start_byte()).line;
+                let end = self.pos_of(child.end_byte()).line;
+                run = Some(match run {
+                    Some((first, _)) => (first, end),
+                    None => (start, end),
+                });
+            } else if let Some((first, last)) = run.take() {
+                self.add_import_fold(folds, first, last);
+            }
+        }
+        if let Some((first, last)) = run {
+            self.add_import_fold(folds, first, last);
+        }
+    }
+
+    fn add_import_fold(
+        &self,
+        folds: &mut std::collections::BTreeMap<usize, Fold>,
+        first: usize,
+        last: usize,
+    ) {
+        if last > first {
+            Self::add_fold(folds, first, last + 1, true);
+        }
+    }
+
+    fn walk_folds(
+        &self,
+        node: tree_sitter::Node<'_>,
+        folds: &mut std::collections::BTreeMap<usize, Fold>,
+    ) {
+        let mut walker = node.walk();
+        for child in node.children(&mut walker) {
+            if child.is_named() && is_foldable(child.kind()) {
+                let start = self.pos_of(child.start_byte()).line;
+                let mut end = self.pos_of(child.end_byte()).line;
+                if child.kind().contains("comment") || !self.ends_with_a_closing_bracket(end) {
+                    end += 1;
+                }
+                if end > start + 1 {
+                    Self::add_fold(folds, start, end, false);
+                }
+            }
+            self.walk_folds(child, folds);
+        }
     }
 
     fn walk(
@@ -513,6 +654,20 @@ impl Highlighter {
                 found,
             );
         }
+    }
+
+    fn ends_with_a_closing_bracket(&self, line: usize) -> bool {
+        let Some(start) = self.line_starts.get(line).copied() else {
+            return false;
+        };
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        matches!(
+            self.text[start..end].trim_start().chars().next(),
+            Some('}' | ']' | ')')
+        )
     }
 
     fn label_at(&self, offset: usize) -> String {
@@ -773,6 +928,75 @@ mod tests {
         assert_eq!(lines.len(), 5);
     }
 
+    fn folding(start: usize, end: usize) -> Fold {
+        Fold {
+            start,
+            hidden: start + 1..end,
+            imports: false,
+        }
+    }
+
+    fn imports_folded(start: usize, end: usize) -> Fold {
+        Fold {
+            start,
+            hidden: start + 1..end,
+            imports: true,
+        }
+    }
+
+    #[test]
+    fn folds_the_bodies_and_comments_that_span_lines() {
+        let (highlighter, _) = highlighted(
+            "a.kt",
+            "class A {\n    fun f() {\n        if (true) {\n            go()\n        }\n    }\n}\n",
+        );
+        assert_eq!(
+            highlighter.folds(),
+            [folding(0, 6), folding(1, 5), folding(2, 4)]
+        );
+
+        let (highlighter, _) = highlighted("a.json", "{\n  \"a\": [\n    1,\n    2\n  ]\n}\n");
+        assert_eq!(highlighter.folds(), [folding(0, 5), folding(1, 4)]);
+
+        let (highlighter, _) = highlighted("a.kt", "/* one\ntwo\nthree */\nfun main() {}\n");
+        assert_eq!(highlighter.folds(), [folding(0, 3)]);
+        let (highlighter, _) = highlighted("a.kt", "fun main() {}\n");
+        assert!(highlighter.folds().is_empty());
+    }
+
+    #[test]
+    fn folds_the_imports_of_a_file_as_one() {
+        let (highlighter, _) = highlighted(
+            "a.kt",
+            "package a\n\nimport x.y\nimport z\nimport q\n\nfun main() {}\n",
+        );
+        assert_eq!(highlighter.folds(), [imports_folded(2, 5)]);
+
+        let (highlighter, _) = highlighted(
+            "a.rs",
+            "use std::io;\nuse std::fmt;\n\nstruct S {\n    a: u8,\n}\n",
+        );
+        assert_eq!(highlighter.folds(), [imports_folded(0, 2), folding(3, 5)]);
+
+        let (highlighter, _) = highlighted(
+            "a.ts",
+            "import a from 'a';\nimport b from 'b';\nimport c from 'c';\n",
+        );
+        assert_eq!(highlighter.folds(), [imports_folded(0, 3)]);
+        let (highlighter, _) = highlighted("a.kt", "import x.y\n");
+        assert!(highlighter.folds().is_empty());
+    }
+
+    #[test]
+    fn folds_the_body_of_a_function_that_has_no_braces() {
+        let (highlighter, _) = highlighted("a.py", "def f():\n    a = 1\n    b = 2\n");
+        assert_eq!(highlighter.folds(), [folding(0, 3), folding(1, 3)]);
+
+        let (highlighter, _) =
+            highlighted("a.kt", "class A {\n    fun f() {\n        go()\n    }\n}\n");
+        assert_eq!(highlighter.folds(), [folding(0, 4), folding(1, 3)]);
+    }
+
     #[test]
     fn lists_the_symbols_of_a_file_without_the_locals_of_functions() {
         let (highlighter, _) = highlighted(
@@ -881,6 +1105,16 @@ mod tests {
             fresh.indent_at(Pos::new(0, 0), "    "),
             None,
             "no parse yet"
+        );
+
+        let (highlighter, _) = highlighted("a.py", "def f():\n    a = 1\n");
+        assert_eq!(
+            highlighter.indent_at(Pos::new(0, 8), "    ").as_deref(),
+            Some("    ")
+        );
+        assert_eq!(
+            highlighter.indent_at(Pos::new(1, 9), "    ").as_deref(),
+            Some("    ")
         );
     }
 
