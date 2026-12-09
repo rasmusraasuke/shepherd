@@ -50,6 +50,12 @@ impl egui_tiles::Behavior<Tab> for TabBehavior<'_> {
                     })
                     .inner;
                 review_outcome(self, outcome, None);
+                if let Some(usages) = path
+                    .as_ref()
+                    .and_then(|path| self.content.open_files.take_usages(path))
+                {
+                    *self.action = Some(Action::Usages(self.window, usages));
+                }
             }
             Tab::CommitReview { path, range, label } => {
                 let Content {

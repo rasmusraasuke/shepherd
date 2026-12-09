@@ -47,6 +47,7 @@ pub struct Editor {
     open_change: Option<OpenChange>,
     change_id: u64,
     navigable: bool,
+    assisted: bool,
     diagnostics: Arc<Vec<Diagnostic>>,
     hover: Option<Hover>,
     definition: Option<Pos>,
@@ -602,6 +603,13 @@ impl Editor {
 
     pub fn set_language_server(&mut self, navigable: bool, diagnostics: Arc<Vec<Diagnostic>>) {
         self.navigable = navigable;
+        self.assisted = navigable;
+        self.diagnostics = diagnostics;
+    }
+
+    pub fn set_navigation(&mut self, navigable: bool, diagnostics: Arc<Vec<Diagnostic>>) {
+        self.navigable = navigable;
+        self.assisted = false;
         self.diagnostics = diagnostics;
     }
 
@@ -1222,11 +1230,13 @@ impl Editor {
                 if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F7)) {
                     self.usages = Some(buffer.cursor());
                 }
-                if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6)) {
-                    self.rename = Rename::at(buffer);
+                if self.assisted {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6)) {
+                        self.rename = Rename::at(buffer);
+                    }
+                    self.scroll_to_cursor |= self.ask_language_server(ui, buffer);
+                    self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
                 }
-                self.scroll_to_cursor |= self.ask_language_server(ui, buffer);
-                self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
             }
             let typed = ui.input(|i| {
                 i.events
@@ -1236,7 +1246,7 @@ impl Editor {
             for event in ui.input(|i| i.events.clone()) {
                 handle_event(ui.ctx(), buffer, event, page_rows);
             }
-            if self.navigable && typed {
+            if self.assisted && typed {
                 self.complete_typed(buffer);
             }
             self.scroll_to_cursor |= before != (buffer.cursor(), buffer.revision());

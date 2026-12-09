@@ -1145,6 +1145,13 @@ impl Review {
         let commit_label = self.commit_label().map(str::to_string);
         let binary = self.files[index].diff.binary;
         let deleted = self.files[index].diff.status == FileStatus::Deleted;
+        if !committed && !binary {
+            let navigable = open_files.has_server(path);
+            let diagnostics = open_files.problems(path);
+            self.view(index)
+                .editor
+                .set_navigation(navigable, diagnostics);
+        }
         let mut file_text = if committed {
             None
         } else if binary {
@@ -1305,6 +1312,8 @@ impl Review {
             ui.colored_label(ui.visuals().error_fg_color, error.as_str());
         }
         let mut shown = None;
+        let mut definition = None;
+        let mut usages = None;
         let fallback = match &file_text {
             Some(Err(message)) => Some(*message),
             _ if !committed && file.diff.hunks.is_empty() => Some("No changes left"),
@@ -1370,6 +1379,8 @@ impl Review {
                 ui.ctx().request_repaint();
             }
             view.scroll_to_current = false;
+            definition = view.editor.take_definition_request();
+            usages = view.editor.take_usages_request();
             let mut revert = None;
             match draft {
                 Some(Draft::Comment) if !lines.is_empty() => {
@@ -1441,6 +1452,12 @@ impl Review {
                 }
                 None => {}
             }
+        }
+        if let Some(pos) = definition {
+            open_files.go_to_definition(path, pos);
+        }
+        if let Some(pos) = usages {
+            open_files.find_usages(path, pos);
         }
         if let Some(ours) = take_side {
             self.take_side(path, ours);

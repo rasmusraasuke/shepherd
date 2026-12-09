@@ -29,7 +29,9 @@ begun: language servers start on their own for the files opened, show their diag
 hover information with its code highlighted, go to definitions, find usages, rename, complete
 code with its imports, offer quick fixes, format code and organize imports, hear about files
 changed on disk, and give their diagnostics to agents through
-`shepherd ctl diagnostics`; the servers are installed on their own when they are missing. What is left of it is below.
+`shepherd ctl diagnostics`; the servers are installed on their own when they are missing. The
+review has that intelligence too: it underlines the problems of the lines it shows and goes to
+definitions and finds usages from them. What is left of it is below.
 
 ## Milestones
 
@@ -37,8 +39,6 @@ changed on disk, and give their diagnostics to agents through
 
 The step that lets IntelliJ be closed for good.
 
-- The same intelligence inside the review: go to definition and find usages from a diff line,
-  diagnostics shown on changed lines
 - Structural editing helpers from the syntax tree: selection by syntax node, outline,
   folding, sensible indentation
 - Other languages come for free where a language server exists

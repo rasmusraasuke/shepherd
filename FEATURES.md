@@ -345,6 +345,10 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   A deleted file can be typed into, which brings it back.
 - **The review keys** work while the text doesn't have the keyboard: Esc or a click on the
   gutter gives them back.
+- **The language server in the review.** The lines shown are read with the same intelligence
+  as the file: the problems the language server found are underlined, resting the pointer on
+  them shows what is wrong, and Cmd+B, Cmd+click and Alt+F7 go to the definition and find the
+  usages of the name under the cursor, as in a file tab.
 - **Revert.** *Revert* in the menu of a hunk (right click) takes it back to how it was
   committed. To revert only some lines, select them with the + in the gutter and press
   *Revert* under the selection; a removed line comes back, an added one goes. A revert is an

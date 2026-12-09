@@ -6,6 +6,7 @@ use std::process::Command;
 
 use super::rows::{Row, rows};
 use super::*;
+use crate::editor::buffer::Pos;
 use crate::git::tests::{commit_all, conflict_repo, temp_repo};
 use crate::testing::TempDir;
 
@@ -1188,5 +1189,162 @@ fn stages_only_the_lines_named_when_a_hunk_mixes_changes() {
     assert_eq!(
         review.stage_only(&["a.txt:1.2-7".to_string()]),
         Err("Hunk 1 of a.txt has no lines 2-7, it has 3".to_string())
+    );
+}
+
+fn next_message(peer: &mut crate::lsp::tests::Peer, method: &str) -> serde_json::Value {
+    std::iter::repeat_with(|| peer.next())
+        .find(|message| message["method"] == method)
+        .unwrap()
+}
+
+fn poll_language_server(harness: &mut Harness<'static, Shown>) {
+    harness.state_mut().files.poll_language_servers();
+    harness.run();
+}
+
+fn run_until(harness: &mut Harness<'static, Shown>, mut done: impl FnMut(&mut Shown) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(harness.state_mut()) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timed out"
+        );
+        poll_language_server(harness);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    harness.run();
+}
+
+fn with_language_server(name: &str) -> (Harness<'static, Shown>, TempDir, crate::lsp::tests::Peer) {
+    let (review, dir) = review(
+        name,
+        &[
+            ("src/main.rs", "fn main() {}\n", "fn main() { start() }\n"),
+            ("README.md", "# Readme\n", "# Readme\n"),
+        ],
+    );
+    let mut harness = show(review, Some("src/main.rs"), 600.0);
+    let (server, mut peer) = crate::lsp::tests::connect(dir.path());
+    harness
+        .state_mut()
+        .files
+        .connect_language_server("Rust", server);
+    poll_language_server(&mut harness);
+    peer.answer_initialize();
+    for _ in 0..6 {
+        poll_language_server(&mut harness);
+    }
+    next_message(&mut peer, "initialized");
+    next_message(&mut peer, "textDocument/didOpen");
+    (harness, dir, peer)
+}
+
+fn digit(harness: &Harness<'_, Shown>) -> f32 {
+    harness.ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                "0".into(),
+                egui::FontId::monospace(13.0),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+    })
+}
+
+fn on_added_line(harness: &Harness<'_, Shown>, column: f32) -> egui::Pos2 {
+    let mark = harness.get_by_label("Reviewed").rect();
+    let editor = harness.get_by_label("Editor").rect();
+    egui::pos2(
+        editor.left() + digit(harness) * column,
+        mark.center().y + mark.height(),
+    )
+}
+
+fn click_with_command(harness: &mut Harness<'static, Shown>, pos: egui::Pos2) {
+    for pressed in [true, false] {
+        harness.event_modifiers(
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Modifiers::COMMAND,
+        );
+        harness.run();
+    }
+}
+
+#[test]
+fn shows_the_problems_of_a_changed_line() {
+    let (mut harness, dir, mut peer) = with_language_server("review-problems");
+    let uri = crate::lsp::uri(&dir.path().join("src/main.rs"));
+    peer.send(serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+        "uri": uri,
+        "diagnostics": [{
+            "range": {"start": {"line": 0, "character": 12}, "end": {"line": 0, "character": 17}},
+            "severity": 1,
+            "message": "Cannot find `start`",
+        }],
+    }}));
+    run_until(&mut harness, |shown| shown.files.problem_count() == 1);
+    let pos = on_added_line(&harness, 14.0);
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.run_steps(4);
+    assert!(harness.query_by_label("Cannot find `start`").is_some());
+}
+
+#[test]
+fn goes_to_the_definition_and_finds_the_usages_of_a_changed_line() {
+    let (mut harness, dir, mut peer) = with_language_server("review-definition");
+    let pos = on_added_line(&harness, 14.0);
+    click_with_command(&mut harness, pos);
+    let request = next_message(&mut peer, "textDocument/definition");
+    assert_eq!(request["params"]["position"]["line"], 0);
+    assert_eq!(request["params"]["position"]["character"], 13);
+    peer.send(
+        serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+            "uri": crate::lsp::uri(&dir.path().join("src/main.rs")),
+            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+        }}),
+    );
+    let mut reveal = None;
+    run_until(&mut harness, |shown| {
+        reveal = shown.files.take_reveal();
+        reveal.is_some()
+    });
+    let reveal = reveal.unwrap();
+    assert_eq!(
+        (reveal.path.as_str(), reveal.start, reveal.end),
+        ("src/main.rs", Pos::new(0, 9), Pos::new(0, 9))
+    );
+
+    harness.key_press_modifiers(egui::Modifiers::ALT, Key::F7);
+    harness.run();
+    let usages = next_message(&mut peer, "textDocument/references");
+    let place = |path: &str, from: u32, to: u32| {
+        serde_json::json!({
+            "uri": crate::lsp::uri(&dir.path().join(path)),
+            "range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}},
+        })
+    };
+    peer.send(
+        serde_json::json!({"jsonrpc": "2.0", "id": usages["id"], "result": [
+            place("src/main.rs", 12, 17),
+            place("README.md", 2, 7),
+        ]}),
+    );
+    let mut usages = None;
+    run_until(&mut harness, |shown| {
+        usages = shown.files.take_usages("src/main.rs");
+        usages.is_some()
+    });
+    assert_eq!(
+        usages
+            .expect("the usages of the name in the review")
+            .title(),
+        "Usages of start"
     );
 }

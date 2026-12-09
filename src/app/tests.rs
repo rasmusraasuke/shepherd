@@ -1726,6 +1726,81 @@ fn renames_a_name_in_open_files_and_on_disk() {
 }
 
 #[test]
+fn finds_the_usages_of_a_name_from_a_review_tab() {
+    use serde_json::json;
+
+    let (mut harness, dir) = harness("review-usages");
+    crate::git::tests::commit_all(&Repo::open(dir.path()).unwrap());
+    fs::write(dir.path().join("src/main.rs"), "fn main() { start() }\n").unwrap();
+    let (server, mut peer) = crate::lsp::tests::connect(dir.path());
+    harness
+        .state_mut()
+        .content
+        .open_files
+        .connect_language_server("Rust", server);
+    harness.state().watcher.refresh_now();
+    harness.state_mut().action = Some(Action::Review {
+        path: "src/main.rs".to_string(),
+        new_tab: false,
+    });
+    harness.run_steps(4);
+    peer.answer_initialize();
+    run_until(&mut harness, |harness| {
+        harness
+            .query_by_label("Starting the Rust language server…")
+            .is_none()
+    });
+    next_message(&mut peer, "initialized");
+    next_message(&mut peer, "textDocument/didOpen");
+
+    let mark = harness.get_by_label("Reviewed").rect();
+    let editor = harness.get_by_label("Editor").rect();
+    let digit = harness.ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                "0".into(),
+                egui::FontId::monospace(13.0),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+    });
+    let pos = egui::pos2(
+        editor.left() + digit * 14.0,
+        mark.center().y + mark.height(),
+    );
+    for pressed in [true, false] {
+        harness.event_modifiers(
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::COMMAND,
+            },
+            Modifiers::COMMAND,
+        );
+        harness.run();
+    }
+    harness.key_press_modifiers(Modifiers::ALT, Key::F7);
+    harness.run();
+    let usages = next_message(&mut peer, "textDocument/references");
+    let place = |path: &str, from: u32, to: u32| {
+        json!({
+            "uri": crate::lsp::uri(&dir.path().join(path)),
+            "range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}},
+        })
+    };
+    peer.send(json!({"jsonrpc": "2.0", "id": usages["id"], "result": [
+        place("src/main.rs", 12, 17),
+        place("README.md", 2, 7),
+    ]}));
+    run_until(&mut harness, |harness| {
+        harness.query_by_label("Usages of start").is_some()
+    });
+    assert!(harness.query_by_label("2 usages in 2 files").is_some());
+}
+
+#[test]
 fn moves_the_tab_of_a_file_the_rename_moves_and_tells_the_server() {
     use serde_json::json;
 

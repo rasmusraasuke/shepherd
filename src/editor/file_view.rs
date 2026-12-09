@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers};
@@ -12,7 +13,7 @@ use crate::editor::{Ask, Editor};
 use crate::git::{Commit, Hunk, Repo};
 use crate::lsp::completion::TextEdit;
 use crate::lsp::install::Installer;
-use crate::lsp::{Change, Event, Lsp, OnDisk};
+use crate::lsp::{Change, Diagnostic, Event, Lsp, OnDisk};
 use crate::panels::search::{FileFound, Reveal};
 use crate::panels::usages::Usages;
 use crate::review::line_diff;
@@ -93,6 +94,22 @@ impl OpenFiles {
 
     pub fn diagnostics(&self, path: Option<&str>) -> String {
         self.lsp.report(path)
+    }
+
+    pub fn has_server(&self, path: &str) -> bool {
+        self.lsp.has_server(path)
+    }
+
+    pub fn problems(&self, path: &str) -> Arc<Vec<Diagnostic>> {
+        self.lsp.diagnostics(path)
+    }
+
+    pub fn go_to_definition(&mut self, path: &str, pos: Pos) {
+        self.lsp.definition(path, pos);
+    }
+
+    pub fn find_usages(&mut self, path: &str, pos: Pos) {
+        self.lsp.usages(path, pos);
     }
 
     pub fn statuses(&self) -> Vec<crate::ui::status::Item> {
