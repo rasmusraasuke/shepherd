@@ -1221,6 +1221,7 @@ fn with_language_server(name: &str) -> (Harness<'static, Shown>, TempDir, crate:
         name,
         &[
             ("src/main.rs", "fn main() {}\n", "fn main() { start() }\n"),
+            ("src/lib.rs", "pub fn start() {}\n", "pub fn start() {}\n"),
             ("README.md", "# Readme\n", "# Readme\n"),
         ],
     );
@@ -1306,8 +1307,8 @@ fn goes_to_the_definition_and_finds_the_usages_of_a_changed_line() {
     assert_eq!(request["params"]["position"]["character"], 13);
     peer.send(
         serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {
-            "uri": crate::lsp::uri(&dir.path().join("src/main.rs")),
-            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+            "uri": crate::lsp::uri(&dir.path().join("src/lib.rs")),
+            "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 12}},
         }}),
     );
     let mut reveal = None;
@@ -1318,7 +1319,7 @@ fn goes_to_the_definition_and_finds_the_usages_of_a_changed_line() {
     let reveal = reveal.unwrap();
     assert_eq!(
         (reveal.path.as_str(), reveal.start, reveal.end),
-        ("src/main.rs", Pos::new(0, 9), Pos::new(0, 9))
+        ("src/lib.rs", Pos::new(0, 7), Pos::new(0, 7))
     );
 
     harness.key_press_modifiers(egui::Modifiers::ALT, Key::F7);
