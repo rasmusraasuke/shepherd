@@ -348,11 +348,17 @@ struct Document {
     lines: Vec<String>,
 }
 
+struct Start {
+    ctx: egui::Context,
+    installer: Installer,
+    env: Vec<(String, String)>,
+}
+
 pub struct Lsp {
     root: PathBuf,
     canonical_root: PathBuf,
     sources: PathBuf,
-    start: Option<(egui::Context, Installer, Vec<(String, String)>)>,
+    start: Option<Start>,
     servers: HashMap<&'static str, Slot>,
     documents: HashMap<String, Document>,
     diagnostics: HashMap<String, Arc<Vec<Diagnostic>>>,
@@ -378,17 +384,19 @@ impl Lsp {
     }
 
     pub fn enable(&mut self, ctx: egui::Context, installer: Installer, env: Vec<(String, String)>) {
-        self.start = Some((ctx, installer, env));
+        self.start = Some(Start {
+            ctx,
+            installer,
+            env,
+        });
     }
 
     #[cfg(test)]
     pub fn connect(&mut self, language: &'static str, server: Server) {
-        self.start.get_or_insert_with(|| {
-            (
-                egui::Context::default(),
-                Installer::new(PathBuf::new(), String::new(), false),
-                Vec::new(),
-            )
+        self.start.get_or_insert_with(|| Start {
+            ctx: egui::Context::default(),
+            installer: Installer::new(PathBuf::new(), String::new(), false),
+            env: Vec::new(),
         });
         self.servers.insert(
             language,
@@ -428,7 +436,7 @@ impl Lsp {
             return;
         }
         let uri = uri(&self.root.join(path));
-        let Some((ctx, installer, _)) = &self.start else {
+        let Some(Start { ctx, installer, .. }) = &self.start else {
             return;
         };
         let Some(running) = self
@@ -741,7 +749,12 @@ impl Lsp {
         let mut actions = Vec::new();
         let mut resolved = Vec::new();
         let mut applied = Vec::new();
-        if let Some((ctx, installer, env)) = &self.start {
+        if let Some(Start {
+            ctx,
+            installer,
+            env,
+        }) = &self.start
+        {
             for slot in self.servers.values_mut() {
                 let Slot::Finding { found, .. } = slot else {
                     continue;
