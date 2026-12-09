@@ -1242,6 +1242,62 @@ fn sends_a_failed_github_action_to_a_new_coding_agent() {
 }
 
 #[test]
+fn sends_a_failed_github_action_to_a_new_session_of_the_open_opencode_tab() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (mut harness, dir) = harness("ci-opencode");
+    let program = dir.write("agent", "#!/bin/sh\ncat\n");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    harness
+        .state_mut()
+        .content
+        .terminals
+        .run_agents_with(&program);
+    harness.state_mut().agents = vec![Agent::Opencode];
+    harness.state_mut().workspace.agent.agent = Some(Agent::Opencode);
+    let id = harness.state_mut().workspace.open_agent(
+        0,
+        None,
+        Agent::Opencode,
+        "s1".to_string(),
+        Tuning::default(),
+    );
+    harness.run();
+    harness.state_mut().checks.prompt = Some("Fix the failed Warnings step".to_string());
+    harness.run();
+    let start = Instant::now();
+    loop {
+        let screen = harness
+            .state()
+            .content
+            .terminals
+            .screen(id)
+            .unwrap_or_default();
+        if screen.contains("/new") && screen.contains("Fix the failed Warnings step") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the agent shows:\n{screen}"
+        );
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        open_tabs(&harness),
+        [vec![
+            Tab::Review(None),
+            Tab::Agent {
+                id,
+                agent: Agent::Opencode,
+                session: "s1".to_string(),
+                tuning: Tuning::default(),
+            },
+        ]]
+    );
+}
+
+#[test]
 fn runs_a_program_in_a_new_terminal_that_takes_the_keyboard() {
     let (mut harness, _dir) = harness("terminal-tab");
     harness.state_mut().content.terminals.run("/bin/cat", &[]);

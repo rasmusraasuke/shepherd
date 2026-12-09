@@ -426,6 +426,17 @@ impl Workspace {
         id
     }
 
+    pub fn focus_agent(&mut self, agent_id: u64) -> Option<usize> {
+        let tab = self.windows.iter().find_map(|window| {
+            window
+                .tabs()
+                .into_iter()
+                .find(|tab| matches!(tab, Tab::Agent { id, .. } if *id == agent_id))
+                .cloned()
+        })?;
+        Some(self.open(tab, 0))
+    }
+
     pub fn set_session(&mut self, agent_id: u64, new: String) -> bool {
         let session = self.windows.iter_mut().find_map(|window| {
             window.tree.tiles.tiles_mut().find_map(|tile| match tile {

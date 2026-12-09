@@ -233,23 +233,43 @@ impl Terminals {
         Some(self.terminals.get(&id)?.as_ref().ok()?.activity)
     }
 
-    pub fn agents(&self) -> Vec<(u64, String)> {
-        let mut agents: Vec<(u64, String)> = self
+    fn open_agents(&self) -> Vec<(u64, Agent)> {
+        let mut agents: Vec<(u64, Agent)> = self
             .running()
             .filter(|(_, terminal)| terminal.activity != Activity::Ended)
-            .filter_map(|(id, terminal)| Some((id, terminal.agent?.name().to_string())))
+            .filter_map(|(id, terminal)| Some((id, terminal.agent?)))
             .collect();
         agents.sort_by_key(|(id, _)| (Some(*id) != self.last_used, *id));
         agents
     }
 
+    pub fn agents(&self) -> Vec<(u64, String)> {
+        self.open_agents()
+            .into_iter()
+            .map(|(id, agent)| (id, agent.name().to_string()))
+            .collect()
+    }
+
+    pub fn agent_tab(&self, agent: Agent) -> Option<u64> {
+        self.open_agents()
+            .into_iter()
+            .find_map(|(id, open)| (open == agent).then_some(id))
+    }
+
     pub fn send(&mut self, id: u64, text: &str) {
+        self.send_lines(id, &[text]);
+    }
+
+    pub fn send_lines(&mut self, id: u64, lines: &[&str]) {
         if let Some(Ok(terminal)) = self.terminals.get_mut(&id)
             && terminal.agent.is_some()
         {
             let mode = *terminal.term.lock().mode();
-            let mut input = paste_bytes(text, mode);
-            input.push(b'\r');
+            let mut input = Vec::new();
+            for line in lines {
+                input.extend(paste_bytes(line, mode));
+                input.push(b'\r');
+            }
             terminal.last_input = Some(Instant::now());
             terminal.write(input);
         }

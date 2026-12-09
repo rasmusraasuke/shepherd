@@ -452,12 +452,14 @@ the background; what it complains about is shown above the commit message.
   once a run is over they are asked for once for each run and attempt, and again after
   logging in. Each failed job's log is fetched once. Without logging in, checks while
   workflows run slow down with how many run, to stay within GitHub's limits.
-- **Fixing it with an agent.** *Send to agent* opens a new tab of the coding agent chosen
-  for new agents (not the one that writes commit messages) and asks it to find out why the
-  step failed and fix it, with the workflow, branch, commit, job, step, link and log in the
-  request. *Solve with agent* at the end of a failed workflow's line does the same with
-  every failed step of that workflow at once. Agents can also ask on their own with
-  `shepherd ctl ci`.
+- **Fixing it with an agent.** *Send to agent* asks the coding agent chosen for new agents
+  (not the one that writes commit messages) to find out why the step failed and fix it,
+  with the workflow, branch, commit, job, step, link and log in the request. *Solve with
+  agent* at the end of a failed workflow's line does the same with every failed step of
+  that workflow at once. For Claude Code it opens a new Agent tab. Opencode has tabs of its
+  own, so when an Opencode Agent tab is already open the request goes there as a new
+  Opencode session tab and that tab is focused; with no Opencode tab open, a new Agent tab
+  is started as usual. Agents can also ask on their own with `shepherd ctl ci`.
 - **Logging in to GitHub.** For a private repository the title bar offers *Log in to
   GitHub*. Shepherd then copies a short code, opens GitHub's device page to paste it in and
   waits until it is approved there; the code is shown in the title bar meanwhile. The login

@@ -122,6 +122,7 @@ enum Action {
     Draft {
         text: String,
     },
+    SolveCi(String),
     Search(u64),
     Usages(usize, Usages),
     Reveal(Reveal),
@@ -374,6 +375,35 @@ impl App {
         self.focus(window, ctx);
     }
 
+    fn solve_ci(&mut self, text: String, ctx: &egui::Context) {
+        let agent = self.chosen_agent();
+        let tab = agent
+            .filter(|agent| *agent == Agent::Opencode)
+            .and_then(|agent| self.content.terminals.agent_tab(agent));
+        if let Some(id) = tab {
+            self.content.terminals.send_lines(id, &["/new", &text]);
+            self.content.terminals.focus(id);
+            if let Some(window) = self.workspace.focus_agent(id) {
+                self.focus(window, ctx);
+            }
+            return;
+        }
+        if let Some(agent) = agent {
+            let tuning = self.workspace.agent.tuning(agent);
+            self.open_agent(
+                0,
+                None,
+                agent,
+                tuning,
+                Prompt {
+                    message: Some(text),
+                    images: Vec::new(),
+                },
+                ctx,
+            );
+        }
+    }
+
     fn apply(&mut self, snapshot: Result<Snapshot, String>) {
         let content = &mut self.content;
         match snapshot {
@@ -530,6 +560,7 @@ impl App {
                     self.content.flow.fail(error);
                 }
             }
+            Action::SolveCi(text) => self.solve_ci(text, ctx),
             Action::Search(window_id) => {
                 self.search_in = Some(window_id);
                 let selected = self.content.open_files.selected_text();
@@ -704,12 +735,7 @@ impl App {
             self.action = Some(Action::Reveal(reveal));
         }
         if let Some(text) = self.checks.take_prompt() {
-            self.action = Some(Action::Send {
-                agent: None,
-                text,
-                window: 0,
-                images: Vec::new(),
-            });
+            self.action = Some(Action::SolveCi(text));
         }
 
         if let Some(action) = self.action.take() {
