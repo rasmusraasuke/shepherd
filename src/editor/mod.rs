@@ -6,6 +6,7 @@ pub mod file_view;
 pub mod highlight;
 pub mod image_view;
 pub mod markdown;
+pub mod outline;
 pub mod rename;
 
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use code::CodeStyle;
 use completion::{Choice, Completions};
 use highlight::Highlighter;
 use markdown::Block;
+use outline::{Outcome, Outline};
 use rename::Rename;
 
 use crate::git::{Commit, Hunk, LineKind, commit_times};
@@ -49,6 +51,7 @@ pub struct Editor {
     navigable: bool,
     assisted: bool,
     diagnostics: Arc<Vec<Diagnostic>>,
+    expanded: Option<(u64, Vec<(Pos, Pos)>)>,
     hover: Option<Hover>,
     definition: Option<Pos>,
     usages: Option<Pos>,
@@ -57,6 +60,7 @@ pub struct Editor {
     rename: Option<Rename>,
     rename_request: Option<(Pos, String)>,
     actions: Option<Actions>,
+    outline: Option<Outline>,
     asks: Vec<Ask>,
 }
 
@@ -611,6 +615,39 @@ impl Editor {
         self.navigable = navigable;
         self.assisted = false;
         self.diagnostics = diagnostics;
+    }
+
+    fn expand_selection(
+        &mut self,
+        buffer: &Buffer,
+        highlighter: Option<&Highlighter>,
+    ) -> Option<(Pos, Pos)> {
+        let (start, end) = buffer
+            .selection()
+            .unwrap_or((buffer.cursor(), buffer.cursor()));
+        let range = highlighter?.enclosing(start, end)?;
+        if self
+            .expanded
+            .as_ref()
+            .is_none_or(|(revision, _)| *revision != buffer.revision())
+        {
+            self.expanded = Some((buffer.revision(), Vec::new()));
+        }
+        self.expanded.as_mut()?.1.push((start, end));
+        Some(range)
+    }
+
+    fn shrink_selection(&mut self, buffer: &mut Buffer) {
+        let Some((_, stack)) = self
+            .expanded
+            .as_mut()
+            .filter(|(revision, _)| *revision == buffer.revision())
+        else {
+            return;
+        };
+        if let Some((start, end)) = stack.pop() {
+            buffer.select(start, end);
+        }
     }
 
     pub fn take_hover_request(&mut self) -> Option<Pos> {
@@ -1205,6 +1242,7 @@ impl Editor {
                 .as_ref()
                 .and_then(|completions| completions.rect),
             self.actions.as_ref().and_then(|actions| actions.rect),
+            self.outline.as_ref().and_then(|outline| outline.rect),
         ];
         let on_popup = popups.iter().flatten().any(|popup| {
             ui.input(|i| i.pointer.interact_pos())
@@ -1212,6 +1250,7 @@ impl Editor {
         });
         if response.clicked_elsewhere() && !on_popup {
             response.surrender_focus();
+            self.outline = None;
         }
         self.active = response.has_focus() || find_has_focus;
         if response.has_focus() && !took_focus && !self.read_only {
@@ -1219,35 +1258,97 @@ impl Editor {
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
-                escape: popups.iter().any(Option::is_some),
+                escape: popups.iter().any(Option::is_some) || self.outline.is_some(),
             };
             ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
             let before = (buffer.cursor(), buffer.revision());
-            if self.navigable {
-                if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-                    self.definition = Some(buffer.cursor());
-                }
-                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F7)) {
-                    self.usages = Some(buffer.cursor());
-                }
-                if self.assisted {
-                    if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6)) {
-                        self.rename = Rename::at(buffer);
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F12)) {
+                self.outline = match self.outline.take() {
+                    Some(_) => None,
+                    None => {
+                        self.completions = None;
+                        self.actions = None;
+                        highlighter
+                            .as_deref()
+                            .map(Highlighter::symbols)
+                            .filter(|symbols| !symbols.is_empty())
+                            .map(Outline::new)
                     }
-                    self.scroll_to_cursor |= self.ask_language_server(ui, buffer);
-                    self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
+                };
+            }
+            if let Some(outline) = &mut self.outline {
+                for event in ui.input(|i| i.events.clone()) {
+                    match outline.key(&event) {
+                        Outcome::None => {}
+                        Outcome::Jump(at) => {
+                            buffer.select(at, at);
+                            self.outline = None;
+                            break;
+                        }
+                        Outcome::Closed => {
+                            self.outline = None;
+                            break;
+                        }
+                    }
                 }
-            }
-            let typed = ui.input(|i| {
-                i.events
-                    .iter()
-                    .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))))
-            });
-            for event in ui.input(|i| i.events.clone()) {
-                handle_event(ui.ctx(), buffer, event, page_rows);
-            }
-            if self.assisted && typed {
-                self.complete_typed(buffer);
+            } else {
+                if self.navigable {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+                        self.definition = Some(buffer.cursor());
+                    }
+                    if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F7)) {
+                        self.usages = Some(buffer.cursor());
+                    }
+                    if self.assisted {
+                        if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6)) {
+                            self.rename = Rename::at(buffer);
+                        }
+                        self.scroll_to_cursor |= self.ask_language_server(ui, buffer);
+                        self.scroll_to_cursor |= self.complete_while_typing(ui, buffer);
+                    }
+                }
+                let typed = ui.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_)))
+                    })
+                });
+                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
+                    && let Some((start, end)) =
+                        self.expand_selection(buffer, highlighter.as_deref())
+                {
+                    buffer.select(start, end);
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown)) {
+                    self.shrink_selection(buffer);
+                }
+                let newline = ui.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::Key {
+                                key: Key::Enter,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    })
+                });
+                let indent = if newline {
+                    let pos = buffer
+                        .selection()
+                        .map_or(buffer.cursor(), |(start, _)| start);
+                    highlighter
+                        .as_deref()
+                        .and_then(|highlighter| highlighter.indent_at(pos, buffer.indent_unit()))
+                } else {
+                    None
+                };
+                for event in ui.input(|i| i.events.clone()) {
+                    handle_event(ui.ctx(), buffer, event, page_rows, indent.as_deref());
+                }
+                if self.assisted && typed {
+                    self.complete_typed(buffer);
+                }
             }
             self.scroll_to_cursor |= before != (buffer.cursor(), buffer.revision());
         }
@@ -1422,6 +1523,13 @@ impl Editor {
                 })
             });
         }
+        if let Some(outline) = &mut self.outline
+            && let Some(at) = outline.ui(ui, cursor_rect.left_bottom() + Vec2::new(0.0, 6.0))
+        {
+            buffer.select(at, at);
+            self.outline = None;
+            self.scroll_to_cursor = true;
+        }
         let picked = self.completions.as_mut().and_then(|completions| {
             let line = layout(ui, &buffer.lines()[cursor.line]);
             let word = egui::Rect::from_min_max(
@@ -1498,7 +1606,13 @@ fn squiggle(painter: &egui::Painter, left: f32, right: f32, y: f32, color: Color
     painter.add(egui::Shape::line(points, egui::Stroke::new(1.0, color)));
 }
 
-fn handle_event(ctx: &egui::Context, buffer: &mut Buffer, event: Event, page_rows: isize) {
+fn handle_event(
+    ctx: &egui::Context,
+    buffer: &mut Buffer,
+    event: Event,
+    page_rows: isize,
+    indent: Option<&str>,
+) {
     match event {
         Event::Text(text) | Event::Ime(ImeEvent::Commit(text)) => buffer.type_text(&text),
         Event::Paste(text) => buffer.insert(&text),
@@ -1515,12 +1629,18 @@ fn handle_event(ctx: &egui::Context, buffer: &mut Buffer, event: Event, page_row
             pressed: true,
             modifiers,
             ..
-        } => handle_key(buffer, key, modifiers, page_rows),
+        } => handle_key(buffer, key, modifiers, page_rows, indent),
         _ => {}
     }
 }
 
-fn handle_key(buffer: &mut Buffer, key: Key, modifiers: Modifiers, page_rows: isize) {
+fn handle_key(
+    buffer: &mut Buffer,
+    key: Key,
+    modifiers: Modifiers,
+    page_rows: isize,
+    indent: Option<&str>,
+) {
     let by_word = if cfg!(target_os = "macos") {
         modifiers.alt
     } else {
@@ -1549,7 +1669,7 @@ fn handle_key(buffer: &mut Buffer, key: Key, modifiers: Modifiers, page_rows: is
         Key::End if modifiers.command => Move::End,
         Key::Home => Move::LineStart,
         Key::End => Move::LineEnd,
-        Key::Enter => return buffer.newline(),
+        Key::Enter => return buffer.newline_with(indent),
         Key::Tab if modifiers.shift => return buffer.outdent(),
         Key::Tab => return buffer.indent(),
         Key::A if modifiers.command => return buffer.select_all(),
@@ -1696,6 +1816,119 @@ mod tests {
             })
             .collect();
         assert_eq!(opened, ["https://example.com/docs"]);
+    }
+
+    fn syntax_harness(
+        text: &str,
+    ) -> egui_kittest::Harness<'static, (Editor, Buffer, Option<Highlighter>)> {
+        let mut highlighter = Highlighter::for_path(Path::new("a.kt")).unwrap();
+        let mut buffer = Buffer::new(text);
+        highlighter.update(&mut buffer);
+        let mut harness = egui_kittest::Harness::builder().build_ui_state(
+            |ui, (editor, buffer, highlighter): &mut (Editor, Buffer, Option<Highlighter>)| {
+                editor.ui(
+                    ui,
+                    "a.kt",
+                    buffer,
+                    highlighter.as_mut(),
+                    None,
+                    &[],
+                    false,
+                    &mut false,
+                    &mut None,
+                );
+            },
+            (Editor::default(), buffer, Some(highlighter)),
+        );
+        harness.set_size(Vec2::new(800.0, 400.0));
+        harness.run();
+        harness.state_mut().0.focus();
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn selects_the_syntax_node_around_the_cursor_and_steps_back_with_alt_down() {
+        let mut harness = syntax_harness("fun main() {\n    println(name)\n}\n");
+        harness.state_mut().1.set_cursor(Pos::new(1, 14), false);
+        harness.run();
+
+        harness.key_press_modifiers(Modifiers::ALT, Key::ArrowUp);
+        harness.run();
+        assert_eq!(harness.state().1.selected_text().as_deref(), Some("name"));
+
+        harness.key_press_modifiers(Modifiers::ALT, Key::ArrowUp);
+        harness.run();
+        let wider = harness.state().1.selected_text().unwrap();
+        assert!(wider.contains("name") && wider.chars().count() > 4);
+
+        harness.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+        harness.run();
+        assert_eq!(harness.state().1.selected_text().as_deref(), Some("name"));
+
+        harness.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+        harness.run();
+        assert_eq!(harness.state().1.selection(), None);
+        assert_eq!(harness.state().1.cursor(), Pos::new(1, 14));
+    }
+
+    #[test]
+    fn lists_the_symbols_of_the_file_and_jumps_to_the_chosen_one() {
+        let mut harness = syntax_harness(
+            "class A {\n    fun f() {\n        val x = 1\n    }\n}\nfun main() {\n    go()\n}\n",
+        );
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F12);
+        harness.run();
+        assert!(harness.query_by_label("class A").is_some());
+        assert!(harness.query_by_label("fun f()").is_some());
+        assert!(harness.query_by_label("fun main()").is_some());
+        assert!(harness.query_by_label("val x = 1").is_none());
+
+        harness.event(egui::Event::Text("main".to_string()));
+        harness.run();
+        assert!(harness.query_by_label("class A").is_none());
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().1.cursor(), Pos::new(5, 0));
+        assert!(harness.query_by_label("fun main()").is_none());
+    }
+
+    #[test]
+    fn closes_the_outline_with_escape_or_a_second_command_f12() {
+        let mut harness = syntax_harness("fun main() {}\n");
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F12);
+        harness.run();
+        assert!(harness.query_by_label("fun main()").is_some());
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.query_by_label("fun main()").is_none());
+
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F12);
+        harness.run();
+        assert!(harness.query_by_label("fun main()").is_some());
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F12);
+        harness.run();
+        assert!(harness.query_by_label("fun main()").is_none());
+        assert_eq!(harness.state().1.cursor(), Pos::default());
+    }
+
+    #[test]
+    fn indents_a_new_line_by_the_syntax_tree() {
+        let mut harness = syntax_harness("fun main() {\n    go()\n}\n");
+        harness.state_mut().1.set_cursor(Pos::new(0, 12), false);
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().1.lines()[1], "    ");
+        assert_eq!(harness.state().1.cursor(), Pos::new(1, 4));
+
+        let mut harness = syntax_harness("fun main() {\n    go()\n}\n");
+        harness.state_mut().1.set_cursor(Pos::new(2, 1), false);
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().1.lines()[3], "");
+        assert_eq!(harness.state().1.cursor(), Pos::new(3, 0));
     }
 
     #[test]

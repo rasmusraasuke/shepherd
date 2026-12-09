@@ -361,15 +361,19 @@ impl Buffer {
         self.typing_at = Some(self.cursor);
     }
 
-    pub fn newline(&mut self) {
-        let line = &self.lines[self
-            .selection()
-            .map_or(self.cursor, |(start, _)| start)
-            .line];
-        let indent: String = line
-            .chars()
-            .take(indent_of(line).min(self.cursor.col))
-            .collect();
+    pub fn newline_with(&mut self, indent: Option<&str>) {
+        let indent = match indent {
+            Some(indent) => indent.to_string(),
+            None => {
+                let line = &self.lines[self
+                    .selection()
+                    .map_or(self.cursor, |(start, _)| start)
+                    .line];
+                line.chars()
+                    .take(indent_of(line).min(self.cursor.col))
+                    .collect()
+            }
+        };
         self.insert(&format!("\n{indent}"));
     }
 
@@ -785,10 +789,10 @@ mod tests {
     #[test]
     fn a_new_line_keeps_the_indentation() {
         let mut buffer = buffer("fn main() {\n    let x = 1;|\n}");
-        buffer.newline();
+        buffer.newline_with(None);
         assert_eq!(shown(&buffer), "fn main() {\n    let x = 1;\n    |\n}");
         let mut buffer = self::buffer("  |  x");
-        buffer.newline();
+        buffer.newline_with(None);
         assert_eq!(shown(&buffer), "  \n  |  x");
     }
 

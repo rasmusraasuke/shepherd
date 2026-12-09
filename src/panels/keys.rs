@@ -25,6 +25,8 @@ const SECTIONS: [(&str, &[(&str, &str)]); 4] = [
             ("Start / end of the file", "⌘↑  ⌘↓"),
             ("Delete the word / the line before", "⌥⌫  ⌘⌫"),
             ("Indent / outdent", "Tab  ⇧Tab"),
+            ("Select the syntax node / step back", "⌥↑  ⌥↓"),
+            ("Outline of the file", "⌘F12"),
             ("Show the changes of the line", "⌘⇧R"),
             ("Annotate with Git Blame", "⌘⇧B"),
             ("Go to the definition", "⌘B  ⌘Click"),

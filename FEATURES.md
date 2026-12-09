@@ -86,6 +86,16 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
 - **Text editing.** Files are edited in their tabs: typing, selecting with Shift and the
   mouse (double click for a word, triple click for a line), copy, cut and paste, undo and
   redo. Enter keeps the indentation; Tab and Shift+Tab indent and outdent the selected lines.
+- **Selection by syntax node.** Alt+Up selects the syntax node around the cursor, then the
+  node around that, and so on up to the whole file; Alt+Down steps back down the same way.
+- **Indentation from the syntax tree.** Enter starts the new line where the syntax tree puts
+  it: inside a block one step further in than the block's first line, and after a closing
+  brace at that brace's own indentation. Text without a syntax tree keeps the indentation of
+  the line being split.
+- **Outline.** Cmd+F12 lists the declarations of the file, such as classes, functions and
+  properties, indented by how they are nested and without the locals inside functions. Typing
+  narrows the list to what contains the typed text; Up and Down choose, Enter or a click jumps
+  to the declaration, Esc or a second Cmd+F12 closes the list.
 - **Saved on their own.** An edit is written to disk half a second after typing stops, and when
   the tab or the editor is closed; Cmd+S saves right away. There is nothing to save by hand.
 - **Uncommitted lines marked.** A file tab marks what differs from the last commit with a

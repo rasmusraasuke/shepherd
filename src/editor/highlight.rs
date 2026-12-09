@@ -8,7 +8,8 @@ use eframe::egui::{Color32, FontId};
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
 use tree_sitter_language::LanguageFn;
 
-use crate::editor::buffer::Buffer;
+use crate::editor::buffer::{Buffer, Pos};
+use crate::editor::outline::Symbol;
 use crate::ui::icons::FileType;
 
 const MAX_SIZE: usize = 2 * 1024 * 1024;
@@ -180,6 +181,18 @@ pub fn color(name: &str, dark: bool) -> Option<Color32> {
 }
 
 pub type Spans = Vec<(Range<usize>, &'static str)>;
+
+fn is_symbol(kind: &str) -> bool {
+    kind.ends_with("_declaration")
+        || kind.ends_with("_definition")
+        || kind.ends_with("_item")
+        || kind.ends_with("_pair")
+        || matches!(kind, "pair" | "table" | "table_array_element" | "element")
+}
+
+fn is_function(kind: &str) -> bool {
+    kind.contains("function") || kind.contains("method") || kind.contains("constructor")
+}
 
 fn grammar_for(extension: &str) -> Option<&'static Grammar> {
     DEFINITIONS
@@ -388,6 +401,128 @@ impl Highlighter {
             self.found = Some((lines.clone(), self.find(lines)));
         }
         &self.found.as_ref().unwrap().1
+    }
+
+    fn offset_of(&self, pos: Pos) -> Option<usize> {
+        let start = *self.line_starts.get(pos.line)?;
+        let end = self
+            .line_starts
+            .get(pos.line + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        let line = &self.text[start..end];
+        let at = line
+            .char_indices()
+            .nth(pos.col)
+            .map_or(line.len(), |(at, _)| at);
+        Some(start + at)
+    }
+
+    fn pos_of(&self, offset: usize) -> Pos {
+        let line = self
+            .line_starts
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1);
+        let start = self.line_starts.get(line).copied().unwrap_or_default();
+        Pos::new(line, self.text[start..offset.max(start)].chars().count())
+    }
+
+    fn innermost<'a>(node: tree_sitter::Node<'a>, from: usize, to: usize) -> tree_sitter::Node<'a> {
+        let mut node = node;
+        loop {
+            let mut children = node.walk();
+            let found = node
+                .children(&mut children)
+                .find(|child| child.start_byte() <= from && to <= child.end_byte());
+            match found {
+                Some(child) => node = child,
+                None => return node,
+            }
+        }
+    }
+
+    pub fn enclosing(&self, start: Pos, end: Pos) -> Option<(Pos, Pos)> {
+        let tree = self.tree.as_ref()?;
+        let (from, to) = (self.offset_of(start)?, self.offset_of(end)?);
+        let mut node = Self::innermost(tree.root_node(), from, to);
+        while node.start_byte() == from && node.end_byte() == to {
+            node = node.parent()?;
+        }
+        Some((self.pos_of(node.start_byte()), self.pos_of(node.end_byte())))
+    }
+
+    pub fn indent_at(&self, pos: Pos, unit: &str) -> Option<String> {
+        let tree = self.tree.as_ref()?;
+        let at = self.offset_of(pos)?;
+        let line_start = *self.line_starts.get(pos.line)?;
+        let before = &self.text[line_start.min(at)..at];
+        if before.trim_end().ends_with('}') {
+            return Some(
+                before
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect(),
+            );
+        }
+        let mut node = Self::innermost(tree.root_node(), at, at);
+        while node.end_byte() == at {
+            node = node.parent()?;
+        }
+        node.parent()?;
+        let start = self.pos_of(node.start_byte()).line;
+        let base: String = self.text[*self.line_starts.get(start)?..]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        Some(format!("{base}{unit}"))
+    }
+
+    pub fn symbols(&self) -> Vec<Symbol> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        self.walk(tree.root_node(), 0, false, &mut found);
+        found
+    }
+
+    fn walk(
+        &self,
+        node: tree_sitter::Node<'_>,
+        depth: usize,
+        in_function: bool,
+        found: &mut Vec<Symbol>,
+    ) {
+        let mut walker = node.walk();
+        for child in node.children(&mut walker) {
+            if !child.is_named() {
+                continue;
+            }
+            let kind = child.kind();
+            let symbol = is_symbol(kind);
+            if symbol && !in_function {
+                found.push(Symbol {
+                    at: self.pos_of(child.start_byte()),
+                    depth,
+                    label: self.label_at(child.start_byte()),
+                });
+            }
+            self.walk(
+                child,
+                depth + usize::from(symbol),
+                in_function || is_function(kind),
+                found,
+            );
+        }
+    }
+
+    fn label_at(&self, offset: usize) -> String {
+        let line = self.text[offset..].split('\n').next().unwrap_or_default();
+        let line = line.split('{').next().unwrap_or_default().trim();
+        let mut label: String = line.chars().take(90).collect();
+        if line.chars().count() > 90 {
+            label.push('…');
+        }
+        label
     }
 
     fn find(&self, lines: Range<usize>) -> Vec<Spans> {
@@ -640,13 +775,124 @@ mod tests {
     }
 
     #[test]
+    fn lists_the_symbols_of_a_file_without_the_locals_of_functions() {
+        let (highlighter, _) = highlighted(
+            "a.kt",
+            "class A {\n    fun f() {\n        val x = 1\n    }\n}\nfun main() {}\n",
+        );
+        let found: Vec<(usize, String, Pos)> = highlighter
+            .symbols()
+            .into_iter()
+            .map(|symbol| (symbol.depth, symbol.label, symbol.at))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (0, "class A".to_string(), Pos::new(0, 0)),
+                (1, "fun f()".to_string(), Pos::new(1, 4)),
+                (0, "fun main()".to_string(), Pos::new(5, 0)),
+            ]
+        );
+
+        let (highlighter, _) = highlighted(
+            "a.rs",
+            "struct S;\nimpl S {\n    fn f(&self) { let x = 1; }\n}\nfn main() {}\n",
+        );
+        let labels: Vec<String> = highlighter
+            .symbols()
+            .into_iter()
+            .map(|symbol| symbol.label)
+            .collect();
+        assert_eq!(labels, ["struct S;", "impl S", "fn f(&self)", "fn main()"]);
+
+        let (highlighter, _) = highlighted("a.json", "{\n  \"a\": 1\n}\n");
+        let labels: Vec<String> = highlighter
+            .symbols()
+            .into_iter()
+            .map(|symbol| symbol.label)
+            .collect();
+        assert_eq!(labels, ["\"a\": 1"]);
+    }
+
+    #[test]
+    fn widens_the_selection_to_the_nodes_that_hold_it() {
+        fn between(lines: &[String], start: Pos, end: Pos) -> String {
+            if start.line == end.line {
+                return lines[start.line]
+                    .chars()
+                    .skip(start.col)
+                    .take(end.col - start.col)
+                    .collect();
+            }
+            let mut text: String = lines[start.line].chars().skip(start.col).collect();
+            for line in &lines[start.line + 1..end.line] {
+                text.push('\n');
+                text.push_str(line);
+            }
+            text.push('\n');
+            text.extend(lines[end.line].chars().take(end.col));
+            text
+        }
+
+        let (highlighter, lines) = highlighted("a.kt", "fun main() {\n    println(name)\n}\n");
+        let mut buffer = Buffer::new(&lines.join("\n"));
+        buffer.set_cursor(Pos::new(1, 14), false);
+        let mut found = Vec::new();
+        for _ in 0..6 {
+            let selection = buffer
+                .selection()
+                .unwrap_or((buffer.cursor(), buffer.cursor()));
+            let Some((start, end)) = highlighter.enclosing(selection.0, selection.1) else {
+                break;
+            };
+            buffer.select(start, end);
+            found.push(between(&lines, start, end));
+        }
+        assert_eq!(found[0], "name");
+        assert!(found.contains(&"println(name)".to_string()));
+        assert!(found.iter().any(|text| text.starts_with("fun main()")));
+        for pair in found.windows(2) {
+            assert!(pair[0].chars().count() < pair[1].chars().count());
+            assert!(pair[1].contains(&pair[0]));
+        }
+    }
+
+    #[test]
+    fn indents_a_new_line_by_the_node_that_holds_the_cursor() {
+        let (highlighter, lines) = highlighted(
+            "a.kt",
+            "fun main() {\n    val x = 1\n    if (x > 0) {\n        println(x)\n    }\n}\n",
+        );
+        let at_end = |line: usize| Pos::new(line, lines[line].chars().count());
+        for (line, expected) in [
+            (0, "    "),
+            (1, "    "),
+            (2, "        "),
+            (4, "    "),
+            (5, ""),
+        ] {
+            assert_eq!(
+                highlighter.indent_at(at_end(line), "    ").as_deref(),
+                Some(expected),
+                "line {line}"
+            );
+        }
+        let fresh = Highlighter::for_path(Path::new("a.kt")).unwrap();
+        assert_eq!(
+            fresh.indent_at(Pos::new(0, 0), "    "),
+            None,
+            "no parse yet"
+        );
+    }
+
+    #[test]
     fn follows_changes_of_the_text_like_parsing_it_anew() {
         let mut buffer = Buffer::new("fun main() {\n    println(\"hõla\")\n}\n");
         let mut highlighter = Highlighter::for_path(Path::new("a.kt")).unwrap();
         highlighter.update(&mut buffer);
         buffer.set_cursor(Pos::new(1, 13), false);
         buffer.type_text("ä\"); val s = \"");
-        buffer.newline();
+        buffer.newline_with(None);
         buffer.insert("/* multi\nline */");
         buffer.select(Pos::new(0, 4), Pos::new(0, 8));
         buffer.type_text("start");

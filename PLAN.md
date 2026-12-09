@@ -31,7 +31,8 @@ code with its imports, offer quick fixes, format code and organize imports, hear
 changed on disk, and give their diagnostics to agents through
 `shepherd ctl diagnostics`; the servers are installed on their own when they are missing. The
 review has that intelligence too: it underlines the problems of the lines it shows and goes to
-definitions and finds usages from them. What is left of it is below.
+definitions and finds usages from them. Selection by syntax node, the outline and indentation
+from the syntax tree are there as well. What is left of it is below.
 
 ## Milestones
 
@@ -39,8 +40,7 @@ definitions and finds usages from them. What is left of it is below.
 
 The step that lets IntelliJ be closed for good.
 
-- Structural editing helpers from the syntax tree: selection by syntax node, outline,
-  folding, sensible indentation
+- Structural editing helpers from the syntax tree: folding
 - Other languages come for free where a language server exists
 
 Done when: a day of Kotlin work happens here without missing IntelliJ.
