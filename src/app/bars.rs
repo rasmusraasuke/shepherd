@@ -174,7 +174,6 @@ impl App {
     }
 
     fn restart_now(&mut self, ctx: &egui::Context) {
-        self.restarting = true;
         self.content.open_files.save_all();
         self.save_layout();
         match update::launch(&self.content.root) {

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 pub use choice::{choice_menu, choice_ui};
 use claude::{claude_background, claude_command, claude_models, claude_session};
+pub use opencode::Private;
 use opencode::{
     OPENCODE_PLUGIN, opencode_background, opencode_command, opencode_models, opencode_plugin,
     opencode_session,

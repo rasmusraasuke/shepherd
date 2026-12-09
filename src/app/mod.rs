@@ -72,7 +72,7 @@ pub struct App {
     updates: update::Updates,
     build: update::Build,
     checks: github::Checks,
-    restarting: bool,
+    private_opencode: Option<agents::Private>,
     projects: Projects,
 }
 
@@ -202,12 +202,32 @@ impl App {
             .ok();
         let path = agents::search_path();
         let agents = agents::found(&path);
+        let other_editor = cfg!(not(test))
+            && control
+                .as_ref()
+                .is_some_and(|control| control::another_editor_runs(&control.socket()));
+        let private_opencode = if cfg!(not(test)) && other_editor {
+            control
+                .as_ref()
+                .and_then(|control| agents::Private::create(control.dir().join("opencode-state")))
+        } else {
+            None
+        };
+        if cfg!(not(test))
+            && !other_editor
+            && let Some(control) = &control
+        {
+            control::stop_leftovers(&control.socket());
+        }
         let mut agent_env = HashMap::from([("PATH".to_string(), path.clone())]);
         if let Some(control) = &control {
             agent_env.insert(
                 control::SOCKET_VARIABLE.to_string(),
                 control.socket().display().to_string(),
             );
+        }
+        if let Some(private) = &private_opencode {
+            agent_env.extend(private.env.iter().cloned());
         }
         let loading_models =
             cfg!(not(test)).then(|| agents::load_models(agents.clone(), agent_env, ctx.clone()));
@@ -236,6 +256,15 @@ impl App {
                     path.clone(),
                     settings.download_language_servers,
                 ),
+                control
+                    .as_ref()
+                    .map(|control| {
+                        vec![(
+                            control::SOCKET_VARIABLE.to_string(),
+                            control.socket().display().to_string(),
+                        )]
+                    })
+                    .unwrap_or_default(),
             );
         }
         content.terminals.set_system_fonts(settings.system_fonts);
@@ -248,6 +277,9 @@ impl App {
                 control::SOCKET_VARIABLE,
                 control.socket().display().to_string(),
             );
+        }
+        if let Some(private) = &private_opencode {
+            content.terminals.set_agent_env(&private.env);
         }
         if !agents.is_empty() {
             let guide = repo.layout_path().with_file_name("shepherd-agent-guide.md");
@@ -296,7 +328,7 @@ impl App {
             action: None,
             titled_branch: None,
             watcher: Watcher::spawn(repo.clone(), ctx),
-            restarting: false,
+            private_opencode,
             repo,
         }
     }
@@ -722,10 +754,11 @@ impl eframe::App for App {
         self.content.open_files.stop_language_servers();
         self.save_layout();
         self.content.terminals.shutdown();
-        if let Some(control) = &self.control
-            && !self.restarting
-        {
+        if let Some(control) = &self.control {
             control::stop_leftovers(&control.socket());
+        }
+        if let Some(private) = self.private_opencode.take() {
+            private.remove();
         }
         self.quick_chat = None;
         self.control = None;

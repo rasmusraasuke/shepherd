@@ -107,6 +107,7 @@ pub struct Terminals {
     system_fonts: bool,
     last_used: Option<u64>,
     env: HashMap<String, String>,
+    agent_env: HashMap<String, String>,
     guide: Option<PathBuf>,
     agent_program: Option<String>,
     starts: HashMap<u64, Prompt>,
@@ -144,6 +145,7 @@ impl Terminals {
             system_fonts: false,
             last_used: None,
             env: HashMap::new(),
+            agent_env: HashMap::new(),
             guide: None,
             agent_program: None,
             starts: HashMap::new(),
@@ -157,6 +159,10 @@ impl Terminals {
 
     pub fn set_env(&mut self, name: &str, value: String) {
         self.env.insert(name.to_string(), value);
+    }
+
+    pub fn set_agent_env(&mut self, env: &[(String, String)]) {
+        self.agent_env.extend(env.iter().cloned());
     }
 
     pub fn set_guide(&mut self, guide: PathBuf) {
@@ -188,6 +194,7 @@ impl Terminals {
             .args(&command.args)
             .current_dir(&self.root)
             .envs(&self.env)
+            .envs(&self.agent_env)
             .envs(command.env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -340,6 +347,7 @@ impl Terminals {
             Some((agent, session, tuning)) => {
                 let command = agent.command(session, start, self.guide.as_deref(), tuning);
                 env.extend(command.env);
+                env.extend(self.agent_env.iter().map(|(k, v)| (k.clone(), v.clone())));
                 env.insert(agents::AGENT_VARIABLE.to_string(), id.to_string());
                 let program = self.agent_program.clone();
                 Some(Shell::new(

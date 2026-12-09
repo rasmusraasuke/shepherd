@@ -58,6 +58,7 @@ impl Server {
         command: &[String],
         root: &Path,
         path_env: &str,
+        env: &[(String, String)],
         ctx: egui::Context,
     ) -> Result<Self, String> {
         let program = Path::new(command.first().ok_or("No language server to start")?);
@@ -65,6 +66,7 @@ impl Server {
             .args(&command[1..])
             .current_dir(root)
             .env("PATH", path_env)
+            .envs(env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

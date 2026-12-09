@@ -101,12 +101,91 @@ pub(super) fn opencode_plugin(guide: &Path) -> PathBuf {
     guide.with_file_name("shepherd-opencode")
 }
 
-fn opencode_cli_config() -> PathBuf {
+fn opencode_config() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_default()
-        .join("opencode/cli.json")
+        .join("opencode")
+}
+
+fn opencode_cli_config() -> PathBuf {
+    opencode_config().join("cli.json")
+}
+
+pub struct Private {
+    root: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+impl Private {
+    pub fn create(root: PathBuf) -> Option<Self> {
+        let shared = crate::dirs::state()?.join("opencode");
+        Self::in_dir(root, &opencode_config(), &shared)
+    }
+
+    pub(super) fn in_dir(root: PathBuf, user: &Path, shared: &Path) -> Option<Self> {
+        let _ = fs::remove_dir_all(&root);
+        let state = root.join("opencode");
+        fs::create_dir_all(&state).ok()?;
+        share_preferences(&state, shared);
+        let config = root.join("config");
+        fs::create_dir_all(&config).ok()?;
+        write_service_config(&config, user)?;
+        Some(Self {
+            env: vec![
+                ("XDG_STATE_HOME".to_string(), root.display().to_string()),
+                (
+                    "OPENCODE_CONFIG_DIR".to_string(),
+                    config.display().to_string(),
+                ),
+            ],
+            root,
+        })
+    }
+
+    pub fn remove(self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn share_preferences(state: &Path, shared: &Path) {
+    for name in [
+        "prompt-history.jsonl",
+        "frecency.jsonl",
+        "model.json",
+        "kv.json",
+    ] {
+        let source = shared.join(name);
+        if source.exists() {
+            let _ = std::os::unix::fs::symlink(source, state.join(name));
+        }
+    }
+}
+
+fn write_service_config(config: &Path, user: &Path) -> Option<()> {
+    if let Ok(entries) = fs::read_dir(user) {
+        for entry in entries.flatten() {
+            if entry.file_name() == "service.json" {
+                continue;
+            }
+            let _ = std::os::unix::fs::symlink(entry.path(), config.join(entry.file_name()));
+        }
+    }
+    let mut service = fs::read_to_string(user.join("service.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    service["port"] = serde_json::json!(free_port());
+    fs::write(config.join("service.json"), service.to_string()).ok()?;
+    Some(())
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map_or(49374, |address| address.port())
 }
 
 pub(super) fn opencode_plugins(plugin: &Path, user: Option<&str>) -> String {

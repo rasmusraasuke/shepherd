@@ -629,7 +629,7 @@ fn tells_when_the_server_stops() {
 fn tells_why_a_server_stopped() {
     let dir = TempDir::new("lsp-complaint");
     let command = ["/bin/sh", "-c", "echo 'no such toolchain' >&2"].map(str::to_string);
-    let server = Server::spawn(&command, dir.path(), "", egui::Context::default()).unwrap();
+    let server = Server::spawn(&command, dir.path(), "", &[], egui::Context::default()).unwrap();
     let mut lsp = Lsp::new(dir.path().to_path_buf());
     lsp.connect("Kotlin", server);
     poll_until(&mut lsp, |lsp| {
@@ -652,7 +652,7 @@ fn looks_for_a_server_away_from_the_editor() {
         dir.path().display().to_string(),
         false,
     );
-    lsp.enable(egui::Context::default(), installer);
+    lsp.enable(egui::Context::default(), installer, Vec::new());
     lsp.sync("a.kt", &Buffer::new(""));
     lsp.sync("notes.md", &Buffer::new(""));
     assert!(status(&lsp).is_some());

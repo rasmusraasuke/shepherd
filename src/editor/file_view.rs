@@ -79,8 +79,13 @@ impl OpenFiles {
         }
     }
 
-    pub fn start_language_servers(&mut self, ctx: egui::Context, installer: Installer) {
-        self.lsp.enable(ctx, installer);
+    pub fn start_language_servers(
+        &mut self,
+        ctx: egui::Context,
+        installer: Installer,
+        env: Vec<(String, String)>,
+    ) {
+        self.lsp.enable(ctx, installer, env);
     }
 
     #[cfg(test)]

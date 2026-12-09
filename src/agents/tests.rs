@@ -9,6 +9,48 @@ fn args(agent: Agent, start: Start, guide: Option<&Path>) -> Vec<String> {
 }
 
 #[test]
+fn gives_a_second_editor_its_own_opencode_service() {
+    let dir = TempDir::new("opencode-private");
+    let user = dir.path().join("user");
+    fs::create_dir_all(&user).unwrap();
+    fs::write(user.join("opencode.jsonc"), "{}").unwrap();
+    fs::write(
+        user.join("service.json"),
+        r#"{"password":"secret","port":1}"#,
+    )
+    .unwrap();
+    let shared = dir.path().join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("prompt-history.jsonl"), "{}\n").unwrap();
+    let root = dir.path().join("private");
+    let private = super::opencode::Private::in_dir(root.clone(), &user, &shared).unwrap();
+    assert!(
+        private
+            .env
+            .contains(&("XDG_STATE_HOME".to_string(), root.display().to_string()))
+    );
+    assert!(private.env.contains(&(
+        "OPENCODE_CONFIG_DIR".to_string(),
+        root.join("config").display().to_string()
+    )));
+    let config = root.join("config");
+    assert_eq!(
+        fs::read_link(config.join("opencode.jsonc")).unwrap(),
+        user.join("opencode.jsonc")
+    );
+    let service: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(config.join("service.json")).unwrap()).unwrap();
+    assert_eq!(service["password"], "secret");
+    assert!(service["port"].as_u64().unwrap() > 1024);
+    assert_eq!(
+        fs::read_link(root.join("opencode/prompt-history.jsonl")).unwrap(),
+        shared.join("prompt-history.jsonl")
+    );
+    private.remove();
+    assert!(!root.exists());
+}
+
+#[test]
 fn finds_the_agents_on_the_path() {
     let (with, without) = (TempDir::new("agents-with"), TempDir::new("agents-without"));
     with.write("opencode", "");

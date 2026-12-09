@@ -352,7 +352,7 @@ pub struct Lsp {
     root: PathBuf,
     canonical_root: PathBuf,
     sources: PathBuf,
-    start: Option<(egui::Context, Installer)>,
+    start: Option<(egui::Context, Installer, Vec<(String, String)>)>,
     servers: HashMap<&'static str, Slot>,
     documents: HashMap<String, Document>,
     diagnostics: HashMap<String, Arc<Vec<Diagnostic>>>,
@@ -377,8 +377,8 @@ impl Lsp {
         }
     }
 
-    pub fn enable(&mut self, ctx: egui::Context, installer: Installer) {
-        self.start = Some((ctx, installer));
+    pub fn enable(&mut self, ctx: egui::Context, installer: Installer, env: Vec<(String, String)>) {
+        self.start = Some((ctx, installer, env));
     }
 
     #[cfg(test)]
@@ -387,6 +387,7 @@ impl Lsp {
             (
                 egui::Context::default(),
                 Installer::new(PathBuf::new(), String::new(), false),
+                Vec::new(),
             )
         });
         self.servers.insert(
@@ -427,7 +428,7 @@ impl Lsp {
             return;
         }
         let uri = uri(&self.root.join(path));
-        let Some((ctx, installer)) = &self.start else {
+        let Some((ctx, installer, _)) = &self.start else {
             return;
         };
         let Some(running) = self
@@ -740,7 +741,7 @@ impl Lsp {
         let mut actions = Vec::new();
         let mut resolved = Vec::new();
         let mut applied = Vec::new();
-        if let Some((ctx, installer)) = &self.start {
+        if let Some((ctx, installer, env)) = &self.start {
             for slot in self.servers.values_mut() {
                 let Slot::Finding { found, .. } = slot else {
                     continue;
@@ -751,7 +752,7 @@ impl Lsp {
                         Err("The language server could not be found".to_string())
                     }
                     Ok(command) => command.and_then(|command| {
-                        Server::spawn(&command, &self.root, &installer.path_env, ctx.clone())
+                        Server::spawn(&command, &self.root, &installer.path_env, env, ctx.clone())
                     }),
                 };
                 *slot = match started {

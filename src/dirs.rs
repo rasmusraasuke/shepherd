@@ -12,6 +12,15 @@ pub fn config() -> Option<PathBuf> {
     })
 }
 
+pub fn state() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    Some(
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state")),
+    )
+}
+
 pub fn cache() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     Some(if cfg!(target_os = "macos") {
@@ -32,9 +41,15 @@ mod tests {
     fn keeps_its_files_under_the_home_directory() {
         let config = config().unwrap();
         let cache = cache().unwrap();
+        let state = state().unwrap();
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let expected_state = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state"));
+        assert_eq!(state, expected_state);
         assert!(config.starts_with(&home));
         assert!(cache.starts_with(&home));
         assert_ne!(config, cache);
+        assert_ne!(config, state);
     }
 }

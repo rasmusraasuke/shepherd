@@ -16,6 +16,10 @@ const STARTING: Duration = Duration::from_secs(10);
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
+const STOP_TRIES: usize = 20;
+
+const STOP_INTERVAL: Duration = Duration::from_millis(50);
+
 #[derive(Serialize, Deserialize)]
 struct Answer {
     ok: bool,
@@ -72,6 +76,10 @@ impl Control {
         self.dir.join("bin")
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn requests(&self) -> Vec<Request> {
         self.requests.try_iter().collect()
     }
@@ -88,11 +96,7 @@ fn remove_stale(parent: &Path, starting: Duration) {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = name
-            .strip_prefix("shepherd-")
-            .and_then(|rest| rest.split_once('-'))
-            .is_some_and(|(pid, n)| pid.parse::<u32>().is_ok() && n.parse::<u32>().is_ok());
+        let ours = is_editor_dir(&entry.file_name().to_string_lossy());
         let old = entry
             .metadata()
             .and_then(|meta| meta.modified())
@@ -101,6 +105,12 @@ fn remove_stale(parent: &Path, starting: Duration) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+fn is_editor_dir(name: &str) -> bool {
+    name.strip_prefix("shepherd-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, n)| pid.parse::<u32>().is_ok() && n.parse::<u32>().is_ok())
 }
 
 fn serve(stream: UnixStream, sender: &Sender<Request>, ctx: &egui::Context) {
@@ -131,29 +141,53 @@ fn serve(stream: UnixStream, sender: &Sender<Request>, ctx: &egui::Context) {
 }
 
 pub fn stop_leftovers(socket: &Path) {
-    stop(|path| doomed(path, socket));
+    stop(|| leftover_pids(&|path| doomed(path, socket)));
 }
 
 fn doomed(socket: &Path, ours: &Path) -> bool {
-    socket == ours || !socket.exists()
+    socket == ours || UnixStream::connect(socket).is_err()
 }
 
-fn stop(doomed: impl Fn(&Path) -> bool) {
-    for _ in 0..3 {
-        let pids = leftover_pids(&doomed);
-        if pids.is_empty() {
-            break;
-        }
-        kill(&pids);
-        thread::sleep(Duration::from_millis(50));
+pub fn another_editor_runs(socket: &Path) -> bool {
+    socket
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|parent| another_editor(parent, socket))
+}
+
+fn another_editor(parent: &Path, ours: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let socket = entry.path().join("control.sock");
+        is_editor_dir(&entry.file_name().to_string_lossy())
+            && socket != ours
+            && UnixStream::connect(socket).is_ok()
+    })
+}
+
+fn stop(found: impl Fn() -> Vec<libc::pid_t>) {
+    let mut pids = found();
+    if pids.is_empty() {
+        return;
     }
+    signal(&pids, libc::SIGTERM);
+    for _ in 0..STOP_TRIES {
+        thread::sleep(STOP_INTERVAL);
+        pids = found();
+        if pids.is_empty() {
+            return;
+        }
+    }
+    signal(&pids, libc::SIGKILL);
 }
 
-fn kill(pids: &[libc::pid_t]) {
+fn signal(pids: &[libc::pid_t], signal: libc::c_int) {
     let own = std::process::id() as libc::pid_t;
     for pid in pids.iter().filter(|pid| **pid != own) {
         unsafe {
-            libc::kill(*pid, libc::SIGKILL);
+            libc::kill(*pid, signal);
         }
     }
 }
@@ -270,9 +304,9 @@ mod tests {
     fn picks_the_processes_of_dead_editors() {
         let dir = crate::testing::TempDir::new("sweep");
         let ours = dir.path().join("ours.sock");
-        std::fs::write(&ours, "").unwrap();
+        let _ours_listener = UnixListener::bind(&ours).unwrap();
         let other = dir.path().join("other.sock");
-        std::fs::write(&other, "").unwrap();
+        let _other_listener = UnixListener::bind(&other).unwrap();
         let dead = dir.path().join("dead.sock");
         let listing = format!(
             "    1   ??  Ss     0:00.10 /sbin/launchd\n\
@@ -296,7 +330,69 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        kill(&[std::process::id() as libc::pid_t, child.id() as libc::pid_t]);
+        signal(
+            &[std::process::id() as libc::pid_t, child.id() as libc::pid_t],
+            libc::SIGKILL,
+        );
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the process is still there"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn finds_other_editors_that_are_listening() {
+        struct ShortDir(PathBuf);
+        impl ShortDir {
+            fn new(name: &str) -> Self {
+                let path = std::env::temp_dir().join(name);
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for ShortDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        static CREATED: AtomicUsize = AtomicUsize::new(0);
+        let dir = ShortDir::new(&format!(
+            "st{}-{}",
+            std::process::id(),
+            CREATED.fetch_add(1, Ordering::SeqCst)
+        ));
+        let ours = dir.0.join("shepherd-1-0");
+        let other = dir.0.join("shepherd-2-0");
+        fs::create_dir_all(&ours).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let socket = ours.join("control.sock");
+        let _listening = UnixListener::bind(&socket).unwrap();
+        fs::create_dir_all(dir.0.join("x")).unwrap();
+        UnixListener::bind(dir.0.join("x/control.sock")).unwrap();
+        assert!(
+            !another_editor_runs(&socket),
+            "the editor's own socket and directories of other things are no other editor"
+        );
+        let _other = UnixListener::bind(other.join("control.sock")).unwrap();
+        assert!(
+            another_editor_runs(&socket),
+            "the socket of another editor that is listening is a running editor"
+        );
+    }
+
+    #[test]
+    fn stops_processes_kindly_before_forcing_them() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 30"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        stop(|| vec![pid]);
         let start = std::time::Instant::now();
         while child.try_wait().unwrap().is_none() {
             assert!(
