@@ -6,24 +6,39 @@ use std::path::{Path, PathBuf};
 pub(super) const OPENCODE_PLUGIN: &str = include_str!("../../assets/opencode-plugin.js");
 
 pub(super) fn opencode_models(env: &HashMap<String, String>) -> Vec<Model> {
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
+    settle(|| {
         let output = std::process::Command::new(OPENCODE.program)
             .args(["api", "GET", "/api/model"])
             .envs(env)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .output();
-        if let Some(models) = output
-            .ok()
-            .and_then(|output| parse_opencode_models(&String::from_utf8_lossy(&output.stdout)))
-        {
-            return models;
+            .output()
+            .ok()?;
+        parse_opencode_models(&String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+pub(super) fn settle(mut fetch: impl FnMut() -> Option<Vec<Model>>) -> Vec<Model> {
+    let mut best = Vec::new();
+    let mut unchanged = 0;
+    for attempt in 0..10 {
+        if attempt > 0 && !cfg!(test) {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let Some(models) = fetch() else {
+            continue;
+        };
+        if models.len() > best.len() {
+            best = models;
+            unchanged = 0;
+        } else if !best.is_empty() && models.len() == best.len() {
+            unchanged += 1;
+            if unchanged >= 4 {
+                break;
+            }
         }
     }
-    Vec::new()
+    best
 }
 
 pub(super) fn parse_opencode_models(output: &str) -> Option<Vec<Model>> {

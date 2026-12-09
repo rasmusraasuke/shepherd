@@ -1,6 +1,6 @@
 use super::choice::{choose_model, efforts, model_name};
 use super::claude::{parse_claude_models, session_hook};
-use super::opencode::{opencode_plugins, parse_opencode_models};
+use super::opencode::{opencode_plugins, parse_opencode_models, settle};
 use super::*;
 use crate::testing::TempDir;
 
@@ -260,6 +260,31 @@ fn reads_the_enabled_models_opencode_offers_with_their_variants() {
         ]
     );
     assert_eq!(parse_opencode_models("ServiceUnavailableError"), None);
+}
+
+#[test]
+fn keeps_the_larger_list_while_opencode_is_still_starting() {
+    let model = |value: &str| Model {
+        name: value.to_string(),
+        value: value.to_string(),
+        efforts: Vec::new(),
+    };
+    let mut reports = [
+        None,
+        Some(Vec::new()),
+        Some(vec![model("one")]),
+        Some(vec![model("one"), model("two")]),
+    ]
+    .into_iter();
+    let models = settle(|| reports.next().unwrap_or_else(|| Some(Vec::new())));
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.value.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert!(settle(|| Some(Vec::new())).is_empty());
 }
 
 #[test]
