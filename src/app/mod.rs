@@ -16,6 +16,7 @@ use crate::agents::{self, Agent, Model, Tuning};
 use crate::app::workspace::{Closing, Sidebar, Tab, Workspace};
 use crate::control::{self, Control};
 use crate::editor::file_view::OpenFiles;
+use crate::editor::highlight::RunTarget;
 use crate::git::watcher::{Snapshot, Watcher};
 use crate::git::{CommitRange, Repo};
 use crate::github;
@@ -30,6 +31,7 @@ use crate::panels::quick_open::QuickOpen;
 use crate::panels::search::{ProjectSearch, Reveal};
 use crate::panels::usages::Usages;
 use crate::review::{self, Review};
+use crate::run;
 use crate::settings::Settings;
 use crate::terminal::{Prompt, Terminals};
 use crate::ui::icons::FileType;
@@ -85,6 +87,7 @@ struct Content {
     open_files: OpenFiles,
     file_tree: FileTree,
     files: Vec<String>,
+    runs: Vec<run::Configuration>,
     search: ProjectSearch,
     terminals: Terminals,
     flow: Flow,
@@ -97,6 +100,10 @@ enum Action {
     NewTerminal(usize, Option<TileId>),
     NewAgent(usize, Option<TileId>, Agent),
     NewReview(usize, Option<TileId>),
+    Run(String),
+    RunConfiguration(run::Configuration),
+    SaveRunConfiguration(run::Configuration),
+    StopRun(String),
     Review {
         path: String,
         new_tab: bool,
@@ -186,6 +193,68 @@ struct Drag {
     point: egui::Pos2,
 }
 impl App {
+    pub(super) fn selected_run(&self) -> Option<String> {
+        self.workspace
+            .run
+            .clone()
+            .filter(|name| {
+                self.content
+                    .runs
+                    .iter()
+                    .any(|configuration| configuration.name == *name)
+            })
+            .or_else(|| {
+                self.content
+                    .runs
+                    .first()
+                    .map(|configuration| configuration.name.clone())
+            })
+    }
+
+    fn run_running(&self, name: &str) -> bool {
+        self.workspace
+            .run_tab(name)
+            .is_some_and(|id| self.content.terminals.is_running(id))
+    }
+
+    fn start_run(&mut self, name: &str, ctx: &egui::Context) {
+        let Some(configuration) = self
+            .content
+            .runs
+            .iter()
+            .find(|configuration| configuration.name == name)
+            .cloned()
+        else {
+            self.content.error = Some(format!("No run configuration is named {name}"));
+            return;
+        };
+        self.run_configuration(configuration, ctx);
+    }
+
+    fn run_configuration(&mut self, configuration: run::Configuration, ctx: &egui::Context) {
+        if let Err(error) = configuration.launch(&self.content.root) {
+            self.content.error = Some(error);
+            return;
+        }
+        let id = match self.workspace.run_tab(&configuration.name) {
+            Some(id) => {
+                self.workspace
+                    .set_run_configuration(id, configuration.clone());
+                id
+            }
+            None => self.workspace.open_run(configuration.clone()),
+        };
+        let window = self.workspace.open(Tab::Run { id, configuration }, 0);
+        self.content.terminals.rerun(id);
+        self.focus(window, ctx);
+    }
+
+    fn stop_run(&mut self, name: &str) {
+        if let Some(id) = self.workspace.run_tab(name) {
+            self.content.terminals.stop(id);
+        }
+    }
+
     pub fn new(repo: Repo, workspace: Workspace, ctx: egui::Context) -> Self {
         Self::with_settings(repo, workspace, Settings::load(), Settings::path(), ctx)
     }
@@ -240,6 +309,7 @@ impl App {
             open_files: OpenFiles::new(repo.root.clone()),
             file_tree: FileTree::default(),
             files: Vec::new(),
+            runs: run::Configuration::load(&repo.root),
             search: ProjectSearch::default(),
             terminals: Terminals::new(repo.root.clone()),
             flow: Flow::new(repo.clone()),
@@ -418,6 +488,7 @@ impl App {
                     .file_tree
                     .set_files(snapshot.files.clone(), &self.workspace.expanded_dirs);
                 content.files = snapshot.files;
+                content.runs = run::Configuration::load(&content.root);
                 content.flow.update(snapshot.status, &snapshot.changes);
                 content.history.set_commits(snapshot.commits);
                 content.open_files.set_head(&snapshot.head);
@@ -468,6 +539,18 @@ impl App {
                 self.workspace.last_review = Some(Tab::Review(None));
                 self.focus(window, ctx);
             }
+            Action::Run(name) => self.start_run(&name, ctx),
+            Action::RunConfiguration(configuration) => self.run_configuration(configuration, ctx),
+            Action::SaveRunConfiguration(configuration) => {
+                match configuration.save(&self.content.root) {
+                    Ok(_) => {
+                        self.content.runs = run::Configuration::load(&self.content.root);
+                        self.workspace.run = Some(configuration.name);
+                    }
+                    Err(error) => self.content.error = Some(error),
+                }
+            }
+            Action::StopRun(name) => self.stop_run(&name),
             Action::Review { path, new_tab } => {
                 let window = self.workspace.show_review(&path, new_tab);
                 self.focus(window, ctx);
@@ -728,6 +811,14 @@ impl App {
         for path in self.content.open_files.take_deleted() {
             self.workspace.close_files_within(&path);
         }
+        if let Some((path, target)) = self.content.open_files.take_run_request() {
+            self.action = Some(Action::RunConfiguration(configuration_for(&path, target)));
+        }
+        if let Some((path, target)) = self.content.open_files.take_save_request() {
+            self.action = Some(Action::SaveRunConfiguration(configuration_for(
+                &path, target,
+            )));
+        }
         if let Some(hash) = self.content.open_files.take_commit_to_open() {
             self.action = Some(Action::ShowCommit(hash));
         }
@@ -794,3 +885,48 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests;
+
+fn configuration_for(path: &str, target: RunTarget) -> run::Configuration {
+    let class = target.class;
+    let simple = class.rsplit('.').next().unwrap_or(&class).to_string();
+    let test = target.method_is_test
+        || is_test_path(path)
+        || simple.ends_with("Test")
+        || simple.ends_with("Tests");
+    let method = target.method.filter(|_| target.method_is_test);
+    let (name, kind) = if test {
+        let name = match &method {
+            Some(method) => format!("Test {simple}.{method}"),
+            None => format!("Test {simple}"),
+        };
+        (
+            name,
+            run::Kind::Test {
+                class,
+                method,
+                module: None,
+            },
+        )
+    } else {
+        (
+            format!("Run {simple}"),
+            run::Kind::Application {
+                main_class: class,
+                module: None,
+                arguments: Vec::new(),
+                vm_options: Vec::new(),
+            },
+        )
+    };
+    run::Configuration {
+        name,
+        kind,
+        working_directory: None,
+        env: Default::default(),
+    }
+}
+
+fn is_test_path(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| matches!(segment, "test" | "tests" | "testFixtures"))
+}

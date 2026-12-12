@@ -5,6 +5,7 @@ use super::{Action, App};
 use crate::editor::buffer::Pos;
 use crate::panels::search::Reveal;
 use crate::review::comments;
+use crate::run;
 use crate::terminal::Activity;
 
 const CONTROL_HELP: &str = "\
@@ -22,6 +23,9 @@ shepherd ctl: ask the editor what the user sees, or have it show something.
   shepherd ctl ci                   How the GitHub Actions workflows of the branch went, with what failed
   shepherd ctl terminals            The terminals and what their programs are doing
   shepherd ctl terminal <id>        What a terminal shows
+  shepherd ctl runs                 The run configurations and what they are doing
+  shepherd ctl run <name>           Start a run configuration
+  shepherd ctl run-output <name>    What the terminal of a run configuration shows
   shepherd ctl open <path>[:<line>[-<line>]]
                                   Open a file, selecting the lines
   shepherd ctl review [<path>]      Show the changes of a file for review, or of the next file to review
@@ -66,6 +70,25 @@ impl App {
                 .ok()
                 .and_then(|id| content.terminals.screen(id))
                 .ok_or_else(|| format!("No terminal {id}")),
+            (Some("runs"), None) => Ok(self.runs()),
+            (Some("run"), Some(name)) => {
+                self.perform(Action::Run(name.to_string()), ctx);
+                let id = self
+                    .workspace
+                    .run_tab(name)
+                    .ok_or_else(|| format!("No run configuration is named {name}"))?;
+                Ok(format!("Running {name} in terminal {id}"))
+            }
+            (Some("run-output"), Some(name)) => {
+                let id = self
+                    .workspace
+                    .run_tab(name)
+                    .ok_or_else(|| format!("No run configuration is named {name}"))?;
+                content
+                    .terminals
+                    .screen(id)
+                    .ok_or_else(|| format!("{name} has not started yet"))
+            }
             (Some("open"), Some(place)) => {
                 let (path, lines) = parse_place(place);
                 if !content.files.iter().any(|file| file == path) {
@@ -155,6 +178,7 @@ impl App {
                 ),
                 Tab::File(path) => format!("- file {path}"),
                 Tab::Terminal(id) => format!("- terminal {id}"),
+                Tab::Run { configuration, .. } => format!("- run {}", configuration.name),
                 Tab::Agent { id, agent, .. } => format!("- agent {id}: {}", agent.name()),
             })
             .collect();
@@ -184,6 +208,10 @@ impl App {
                 } else {
                     ""
                 }
+            ),
+            format!(
+                "Run configurations: {} (`shepherd ctl runs` lists them)",
+                self.content.runs.len()
             ),
             format!(
                 "{} (`shepherd ctl ci` shows more)",
@@ -248,6 +276,7 @@ impl App {
                     id, agent: held, ..
                 } if agent => Some((*id, held.name().to_string())),
                 Tab::Terminal(id) if !agent => Some((*id, "Terminal".to_string())),
+                Tab::Run { id, configuration } if !agent => Some((*id, configuration.name.clone())),
                 _ => None,
             })
             .collect()
@@ -272,6 +301,38 @@ impl App {
         }
     }
 
+    fn runs(&self) -> String {
+        if self.content.runs.is_empty() {
+            return "Run configurations: none".to_string();
+        }
+        let lines: Vec<String> = self
+            .content
+            .runs
+            .iter()
+            .map(|configuration| {
+                let state = match self.workspace.run_tab(&configuration.name) {
+                    Some(id) => match self.content.terminals.activity(id) {
+                        Some(Activity::Working) => "running",
+                        Some(Activity::Waiting) => "waiting",
+                        Some(Activity::Idle) => "idle",
+                        Some(Activity::Ended) => "ended",
+                        None => "not started",
+                    },
+                    None => "not started",
+                };
+                format!(
+                    "- {}: {} ({state})",
+                    configuration.name,
+                    describe(&configuration.kind)
+                )
+            })
+            .collect();
+        format!(
+            "Run configurations (`shepherd ctl run <name>` starts one, `shepherd ctl run-output <name>` shows its output):\n{}",
+            lines.join("\n")
+        )
+    }
+
     fn agents_state(&self) -> String {
         let lines: Vec<String> = self
             .tabs_of(true)
@@ -288,6 +349,20 @@ impl App {
                 "Agents (`shepherd ctl terminal <id>` shows one):\n{}",
                 lines.join("\n")
             )
+        }
+    }
+}
+
+fn describe(kind: &run::Kind) -> String {
+    match kind {
+        run::Kind::Gradle { tasks, .. } => format!("gradle {}", tasks.join(" ")),
+        run::Kind::Application { main_class, .. } => format!("application {main_class}"),
+        run::Kind::Test { class, method, .. } => match method {
+            Some(method) => format!("test {class}.{method}"),
+            None => format!("test {class}"),
+        },
+        run::Kind::Command { program, arguments } => {
+            format!("command {program} {}", arguments.join(" "))
         }
     }
 }

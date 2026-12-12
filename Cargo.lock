@@ -3203,6 +3203,7 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "resvg",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "tree-sitter",

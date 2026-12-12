@@ -24,21 +24,11 @@ around that loop.
 
 ## Where we are
 
-Milestones 1 to 13 are done and FEATURES.md describes what they brought. Milestone 14 is
-next, and it is below.
+Milestones 1 to 14 are done and FEATURES.md describes what they brought.
 
 ## Milestones
 
-### 14. Run configurations
-
-- Run configurations stored as plain files in the repository, so they can be committed and
-  shared with the team
-- A run button and a picker for the current configuration, as in IntelliJ
-- Output in a terminal tab like any other; rerun and stop; several running at once
-- Tests: run a test or a class from the editor, failures link to the code
-- Agents can list, start and read the output of run configurations
-
-Done when: a teammate can clone the repo and press run.
+Nothing is planned yet.
 
 ## Deliberately left out (for now)
 

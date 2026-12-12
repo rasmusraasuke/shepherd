@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, Key, Modifiers};
 
 use crate::editor::buffer::{Buffer, Pos};
-use crate::editor::highlight::Highlighter;
+use crate::editor::highlight::{Highlighter, RunTarget};
 use crate::editor::image_view::{ImageView, Source};
 use crate::editor::{Ask, Editor};
 use crate::git::{Commit, Hunk, Repo};
@@ -33,6 +33,8 @@ pub struct OpenFiles {
     lsp: Lsp,
     reveal: Option<Reveal>,
     usages: Option<(String, Usages)>,
+    run_request: Option<(String, RunTarget)>,
+    save_request: Option<(String, RunTarget)>,
     moved: Vec<(String, String)>,
     deleted: Vec<String>,
 }
@@ -74,6 +76,8 @@ impl OpenFiles {
             commit_to_open: None,
             reveal: None,
             usages: None,
+            run_request: None,
+            save_request: None,
             moved: Vec::new(),
             deleted: Vec::new(),
         }
@@ -361,6 +365,12 @@ impl OpenFiles {
         for (path, file) in &mut self.files {
             file.editor
                 .set_language_server(self.lsp.has_server(path), self.lsp.diagnostics(path));
+            if let Some(target) = file.editor.take_run_request() {
+                self.run_request = Some((path.clone(), target));
+            }
+            if let Some(target) = file.editor.take_save_request() {
+                self.save_request = Some((path.clone(), target));
+            }
             if let Some(pos) = file.editor.take_hover_request() {
                 self.lsp.hover(path, pos);
             }
@@ -507,6 +517,14 @@ impl OpenFiles {
 
     pub fn take_commit_to_open(&mut self) -> Option<String> {
         self.commit_to_open.take()
+    }
+
+    pub fn take_run_request(&mut self) -> Option<(String, RunTarget)> {
+        self.run_request.take()
+    }
+
+    pub fn take_save_request(&mut self) -> Option<(String, RunTarget)> {
+        self.save_request.take()
     }
 
     pub fn blame_on(&self, path: &str) -> bool {

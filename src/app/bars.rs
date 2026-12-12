@@ -1,10 +1,12 @@
-use eframe::egui::{self, ViewportCommand};
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
+use eframe::egui::{self, PopupCloseBehavior, RichText, Sense, ViewportCommand};
 
 use super::workspace::{Sidebar, Tab};
 use super::{Action, App};
 use crate::panels::file_tree::FileLook;
 use crate::panels::flow;
 use crate::review;
+use crate::run;
 use crate::ui::icons::{self, Icon};
 use crate::ui::status;
 use crate::ui::theme;
@@ -22,6 +24,14 @@ const STATUS_GAP: f32 = 16.0;
 
 impl App {
     pub(super) fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let selected = self.selected_run();
+        if let Some(name) = &selected {
+            self.workspace.run = Some(name.clone());
+        }
+        let running = selected
+            .as_deref()
+            .is_some_and(|name| self.run_running(name));
+        let mut run_action = None;
         egui::Panel::top("title")
             .resizable(false)
             .exact_size(TITLE_HEIGHT)
@@ -52,6 +62,8 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let project = self.projects.ui(ui);
                         let op = self.content.flow.branch_ui(ui);
+                        run_action =
+                            run_bar(ui, &self.content.runs, &mut self.workspace.run, running);
                         (project, op, ui.min_rect().right())
                     })
                     .inner;
@@ -66,6 +78,12 @@ impl App {
                     self.projects.fail(error);
                 }
             });
+        if let Some(action) = run_action {
+            self.action = Some(match action {
+                RunAction::Run(name) => Action::Run(name),
+                RunAction::Stop(name) => Action::StopRun(name),
+            });
+        }
     }
 
     fn statuses(&mut self, ctx: &egui::Context) -> (Vec<status::Item>, bool) {
@@ -353,4 +371,63 @@ impl App {
             });
         }
     }
+}
+
+pub(super) enum RunAction {
+    Run(String),
+    Stop(String),
+}
+
+fn run_bar(
+    ui: &mut egui::Ui,
+    configurations: &[run::Configuration],
+    selected: &mut Option<String>,
+    running: bool,
+) -> Option<RunAction> {
+    if configurations.is_empty() {
+        return None;
+    }
+    let name = selected
+        .clone()
+        .filter(|name| {
+            configurations
+                .iter()
+                .any(|configuration| configuration.name == *name)
+        })
+        .unwrap_or_else(|| configurations[0].name.clone());
+    *selected = Some(name.clone());
+    let button = theme::dropdown(RichText::new(name.as_str()).strong()).truncate();
+    let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+    let (response, _) = MenuButton::from_button(button).config(config).ui(ui, |ui| {
+        for configuration in configurations {
+            if ui
+                .selectable_label(configuration.name == name, &configuration.name)
+                .clicked()
+            {
+                *selected = Some(configuration.name.clone());
+                ui.close();
+            }
+        }
+    });
+    theme::caret(ui, &response);
+    response.on_hover_text("Run configurations");
+    let run = icon_button(ui, Icon::Play, "Run", true).then(|| RunAction::Run(name.clone()));
+    let stop = icon_button(ui, Icon::Stop, "Stop", running).then(|| RunAction::Stop(name.clone()));
+    run.or(stop)
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 20.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    icons::paint(ui.painter(), rect.center(), 14.0, icon, color);
+    response.on_hover_text(label).clicked() && enabled
 }

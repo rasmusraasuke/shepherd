@@ -8,6 +8,7 @@ use crate::agents::Agent;
 use crate::editor::buffer::Pos;
 use crate::panels::search::Reveal;
 use crate::review::{self, Review};
+use crate::run;
 use crate::terminal::Activity;
 use crate::ui::{cursor, theme};
 
@@ -87,6 +88,47 @@ impl egui_tiles::Behavior<Tab> for TabBehavior<'_> {
                 }
             }
             Tab::Terminal(id) => self.content.terminals.ui(ui, *id),
+            Tab::Run { id, configuration } => {
+                let failures = self
+                    .content
+                    .terminals
+                    .screen(*id)
+                    .map(|screen| run::failures(&screen, &self.content.files))
+                    .unwrap_or_default();
+                if !failures.is_empty() {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let label = if failures.len() == 1 {
+                                    "1 failure".to_string()
+                                } else {
+                                    format!("{} failures", failures.len())
+                                };
+                                ui.colored_label(ui.visuals().error_fg_color, label);
+                                for failure in failures.iter().take(6) {
+                                    let button = theme::quiet(failure.label.as_str()).truncate();
+                                    let hover = format!("Open {}:{}", failure.path, failure.line);
+                                    if ui.add(button).on_hover_text(hover).clicked() {
+                                        let at = Pos::new(failure.line.saturating_sub(1), 0);
+                                        *self.action = Some(Action::Reveal(Reveal {
+                                            path: failure.path.clone(),
+                                            start: at,
+                                            end: at,
+                                            focus: true,
+                                        }));
+                                    }
+                                }
+                            });
+                        });
+                }
+                match configuration.launch(&self.content.root) {
+                    Ok(launch) => self.content.terminals.run_ui(ui, *id, &launch),
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+            }
             Tab::Agent {
                 id,
                 agent,
@@ -108,11 +150,22 @@ impl egui_tiles::Behavior<Tab> for TabBehavior<'_> {
     fn tab_title_for_pane(&mut self, tab: &Tab) -> egui::WidgetText {
         let id = match tab {
             Tab::Terminal(id) => *id,
+            Tab::Run { id, .. } => *id,
             Tab::Agent { id, .. } => *id,
             _ => return tab.title().into(),
         };
         let terminals = &self.content.terminals;
-        let title = terminals.title(id).unwrap_or_else(|| tab.title());
+        let title = match tab {
+            Tab::Run { configuration, .. } => {
+                let name = configuration.name.clone();
+                if terminals.activity(id) == Some(Activity::Ended) {
+                    format!("{name} (exited)")
+                } else {
+                    name
+                }
+            }
+            _ => terminals.title(id).unwrap_or_else(|| tab.title()),
+        };
         let dot = match terminals.activity(id) {
             Some(Activity::Working) => review::NEW_COLOR,
             Some(Activity::Waiting) => WAITING_COLOR,
@@ -147,6 +200,14 @@ impl egui_tiles::Behavior<Tab> for TabBehavior<'_> {
             }
             if ui.button("New review").clicked() {
                 *self.action = Some(Action::NewReview(self.window, Some(tile_id)));
+            }
+            if !self.content.runs.is_empty() {
+                ui.separator();
+                for configuration in &self.content.runs {
+                    if ui.button(format!("Run {}", configuration.name)).clicked() {
+                        *self.action = Some(Action::Run(configuration.name.clone()));
+                    }
+                }
             }
         });
     }
@@ -256,6 +317,21 @@ impl egui_tiles::Behavior<Tab> for TabBehavior<'_> {
             _ => None,
         };
         response.context_menu(|ui| {
+            if let Tab::Run {
+                configuration: run_configuration,
+                ..
+            } = tab
+            {
+                if ui.button("Rerun").clicked() {
+                    *self.action = Some(Action::Run(run_configuration.name.clone()));
+                    ui.close();
+                }
+                if ui.button("Stop").clicked() {
+                    *self.action = Some(Action::StopRun(run_configuration.name.clone()));
+                    ui.close();
+                }
+                ui.separator();
+            }
             if let Some(path) = &history
                 && ui.button("File history").clicked()
             {

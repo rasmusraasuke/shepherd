@@ -9,7 +9,9 @@ use super::tabs::TabBehavior;
 use super::workspace::Sidebar;
 use super::*;
 use crate::editor::buffer::Pos;
+use crate::editor::highlight::RunTarget;
 use crate::git::tests::temp_repo;
+use crate::terminal::Activity;
 use crate::testing::TempDir;
 
 fn harness(name: &str) -> (Harness<'static, App>, TempDir) {
@@ -2114,4 +2116,368 @@ fn closes_other_tabs_from_the_tab_menu_and_stops_their_terminals() {
     harness.run();
     assert_eq!(open_tabs(&harness), [vec![file("src/main.rs")]]);
     assert!(!harness.state().content.terminals.is_open(1));
+}
+
+fn load_runs(harness: &mut Harness<'static, App>, dir: &TempDir) {
+    harness.state_mut().content.runs = run::Configuration::load(dir.path());
+    harness.run();
+}
+
+fn write_runs(dir: &TempDir) {
+    dir.write(
+        ".shepherd/run/First.json",
+        r#"{"type": "command", "program": "/bin/sh", "arguments": ["-c", "echo first"]}"#,
+    );
+    dir.write(
+        ".shepherd/run/Say hello.json",
+        r#"{"type": "command", "program": "/bin/sh", "arguments": ["-c", "echo hello; sleep 30"]}"#,
+    );
+}
+
+#[test]
+fn runs_a_configuration_in_a_tab_and_stops_it() {
+    let (mut harness, dir) = harness("run-configuration");
+    write_runs(&dir);
+    load_runs(&mut harness, &dir);
+
+    harness.get_by_label("Run").click();
+    harness.run();
+    let tabs = open_tabs(&harness);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].len(), 2);
+    assert!(matches!(
+        &tabs[0][1],
+        Tab::Run { configuration, .. } if configuration.name == "First"
+    ));
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("first"))
+    });
+
+    harness.get_by_label("Stop").click();
+    run_until(&mut harness, |harness| {
+        harness.state().content.terminals.activity(1) == Some(Activity::Ended)
+    });
+}
+
+#[test]
+fn the_run_picker_chooses_which_configuration_runs_and_reruns_it() {
+    let (mut harness, dir) = harness("run-picker");
+    write_runs(&dir);
+    load_runs(&mut harness, &dir);
+
+    harness.get_by_label("First").click();
+    harness.run();
+    harness.get_by_label("Say hello").click();
+    harness.run();
+    harness.get_by_label("Run").click();
+    harness.run();
+    let tabs = open_tabs(&harness);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].len(), 2);
+    assert!(matches!(
+        &tabs[0][1],
+        Tab::Run { configuration, .. } if configuration.name == "Say hello"
+    ));
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("hello"))
+    });
+
+    harness.get_by_label("Run").click();
+    harness.run();
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("hello"))
+    });
+    assert_eq!(open_tabs(&harness)[0].len(), 2);
+}
+
+#[test]
+fn agents_list_and_start_run_configurations() {
+    let (mut harness, dir) = harness("run-ctl");
+    write_runs(&dir);
+    load_runs(&mut harness, &dir);
+
+    let listed = ask(&mut harness, &["runs"]).unwrap();
+    assert!(listed.contains("- First: command /bin/sh -c echo first (not started)"));
+    assert!(listed.contains("- Say hello: command /bin/sh -c echo hello; sleep 30 (not started)"));
+
+    assert_eq!(
+        ask(&mut harness, &["run", "First"]),
+        Ok("Running First in terminal 1".to_string())
+    );
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("first"))
+    });
+    assert!(
+        ask(&mut harness, &["run-output", "First"])
+            .unwrap()
+            .contains("first")
+    );
+    assert!(ask(&mut harness, &["run", "Missing"]).is_err());
+    assert!(ask(&mut harness, &["run-output", "Missing"]).is_err());
+}
+
+#[test]
+fn runs_a_test_at_the_cursor_as_a_test_configuration() {
+    let target = RunTarget {
+        class: "shop.MyTest".to_string(),
+        method: Some("works".to_string()),
+        method_is_test: true,
+    };
+    let configuration = configuration_for("src/test/kotlin/shop/MyTest.kt", target);
+    assert_eq!(configuration.name, "Test MyTest.works");
+    assert_eq!(
+        configuration.kind,
+        run::Kind::Test {
+            class: "shop.MyTest".to_string(),
+            method: Some("works".to_string()),
+            module: None,
+        }
+    );
+}
+
+#[test]
+fn runs_a_main_class_at_the_cursor_as_an_application_configuration() {
+    let target = RunTarget {
+        class: "shop.MainKt".to_string(),
+        method: Some("main".to_string()),
+        method_is_test: false,
+    };
+    let configuration = configuration_for("src/main/kotlin/shop/Main.kt", target);
+    assert_eq!(configuration.name, "Run MainKt");
+    assert_eq!(
+        configuration.kind,
+        run::Kind::Application {
+            main_class: "shop.MainKt".to_string(),
+            module: None,
+            arguments: Vec::new(),
+            vm_options: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn runs_the_class_of_a_test_when_the_cursor_is_not_on_a_test() {
+    let target = RunTarget {
+        class: "shop.MyTest".to_string(),
+        method: Some("helper".to_string()),
+        method_is_test: false,
+    };
+    let configuration = configuration_for("src/test/kotlin/shop/MyTest.kt", target);
+    assert_eq!(configuration.name, "Test MyTest");
+    assert_eq!(
+        configuration.kind,
+        run::Kind::Test {
+            class: "shop.MyTest".to_string(),
+            method: None,
+            module: None,
+        }
+    );
+}
+
+#[test]
+fn a_failure_in_a_runs_output_opens_the_place_in_the_code() {
+    let (mut harness, dir) = harness("run-failure");
+    dir.write(
+        ".shepherd/run/MyTest.json",
+        r#"{"type": "command", "program": "/bin/sh", "arguments": ["-c", "printf '    at shop.MyTest.works(MyTest.kt:12)\\n'; sleep 5"]}"#,
+    );
+    harness.state_mut().content.runs = run::Configuration::load(dir.path());
+    let path = "src/test/kotlin/shop/MyTest.kt";
+    dir.write(path, "package shop\n");
+    harness.state().watcher.refresh_now();
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .files
+            .iter()
+            .any(|file| file == path)
+    });
+    harness.run();
+
+    harness.get_by_label("Run").click();
+    harness.run();
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("MyTest.kt:12"))
+    });
+    harness.get_by_label("1 failure").click();
+    harness.run();
+    harness
+        .get_by_label("shop.MyTest.works(MyTest.kt:12)")
+        .click();
+    harness.run();
+    assert!(
+        open_tabs(&harness)[0].contains(&Tab::File("src/test/kotlin/shop/MyTest.kt".to_string()))
+    );
+}
+
+#[test]
+fn saves_the_run_configuration_of_the_code_under_the_cursor() {
+    let (mut harness, dir) = harness("save-run");
+    let target = RunTarget {
+        class: "shop.MyTest".to_string(),
+        method: Some("works".to_string()),
+        method_is_test: true,
+    };
+    let configuration = configuration_for("src/test/kotlin/shop/MyTest.kt", target);
+    harness.state_mut().perform(
+        Action::SaveRunConfiguration(configuration),
+        &egui::Context::default(),
+    );
+    harness.run();
+
+    assert!(
+        dir.path()
+            .join(".shepherd/run/Test MyTest.works.json")
+            .is_file()
+    );
+    assert!(
+        harness
+            .state()
+            .content
+            .runs
+            .iter()
+            .any(|configuration| configuration.name == "Test MyTest.works")
+    );
+    assert_eq!(
+        harness.state().workspace.run.as_deref(),
+        Some("Test MyTest.works")
+    );
+}
+
+#[test]
+fn offers_to_run_the_test_under_the_cursor() {
+    let (mut harness, dir) = harness("run-from-editor");
+    let path = "src/test/kotlin/shop/MyTest.kt";
+    dir.write(
+        path,
+        "package shop\n\nclass MyTest {\n    @Test\n    fun works() {\n        check(true)\n    }\n}\n",
+    );
+    harness.state_mut().content.files.push(path.to_string());
+    harness.state_mut().action = Some(Action::Open(file(path), 0));
+    harness.run();
+
+    let editor = harness.get_by_label("Editor").rect();
+    let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+    let row = harness.ctx.fonts_mut(|fonts| fonts.row_height(&font)) + 2.0;
+    let pos = egui::pos2(editor.left() + 200.0, editor.top() + row * 4.5);
+    harness.event(egui::Event::PointerMoved(pos));
+    for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+    }
+    harness.run();
+    harness.get_by_label("Run MyTest.works");
+    harness.get_by_label("Save as a run configuration");
+
+    let wrapper = dir.write("gradlew", "#!/bin/sh\necho test started\n");
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    harness.get_by_label("Run MyTest.works").click();
+    harness.run();
+    let tabs = open_tabs(&harness);
+    assert!(tabs[0].iter().any(|tab| matches!(
+        tab,
+        Tab::Run { configuration, .. } if configuration.name == "Test MyTest.works"
+    )));
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("test started"))
+    });
+}
+
+#[test]
+fn the_stop_button_ends_a_run() {
+    let (mut harness, dir) = harness("run-stop");
+    dir.write(
+        ".shepherd/run/Long.json",
+        r#"{"type": "command", "program": "/bin/sh", "arguments": ["-c", "trap '' HUP; echo ready; sleep 30"]}"#,
+    );
+    harness.state_mut().content.runs = run::Configuration::load(dir.path());
+    harness.run();
+
+    harness.get_by_label("Run").click();
+    harness.run();
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("ready"))
+    });
+    harness.get_by_label("Stop").click();
+    run_until(&mut harness, |harness| {
+        harness.state().content.terminals.activity(1) == Some(Activity::Ended)
+    });
+    assert!(!harness.state().content.terminals.is_running(1));
+}
+
+#[test]
+fn a_stopped_run_says_that_it_ended_and_offers_to_rerun() {
+    let (mut harness, dir) = harness("run-stopped-overlay");
+    dir.write(
+        ".shepherd/run/Long.json",
+        r#"{"type": "command", "program": "/bin/sh", "arguments": ["-c", "echo ready; sleep 30"]}"#,
+    );
+    harness.state_mut().content.runs = run::Configuration::load(dir.path());
+    harness.run();
+    harness.get_by_label("Run").click();
+    harness.run();
+    run_until(&mut harness, |harness| {
+        harness
+            .state()
+            .content
+            .terminals
+            .screen(1)
+            .is_some_and(|screen| screen.contains("ready"))
+    });
+    harness.get_by_label("Stop").click();
+    run_until(&mut harness, |harness| {
+        harness.state().content.terminals.activity(1) == Some(Activity::Ended)
+    });
+    for _ in 0..3 {
+        harness.run();
+    }
+    harness.get_by_label("The run has ended");
+    harness.get_by_label("Rerun");
+    harness.get_by_label("Long (exited)");
 }

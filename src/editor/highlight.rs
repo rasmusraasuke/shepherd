@@ -331,12 +331,28 @@ pub struct Highlighter {
     injections: Vec<Injection>,
     text: String,
     line_starts: Vec<usize>,
+    file_class: Option<String>,
     found: Option<(Range<usize>, Vec<Spans>)>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct RunTarget {
+    pub class: String,
+    pub method: Option<String>,
+    pub method_is_test: bool,
 }
 
 impl Highlighter {
     pub fn for_path(path: &Path) -> Option<Self> {
-        Self::for_extension(&FileType::extension(path.to_str()?))
+        let extension = FileType::extension(path.to_str()?);
+        let mut highlighter = Self::for_extension(&extension)?;
+        let stem = path.file_stem()?.to_str()?;
+        highlighter.file_class = match extension.as_str() {
+            "kt" => Some(format!("{stem}Kt")),
+            "java" => Some(stem.to_string()),
+            _ => None,
+        };
+        Some(highlighter)
     }
 
     fn for_language(language: &str) -> Option<Self> {
@@ -366,6 +382,7 @@ impl Highlighter {
             injections: Vec::new(),
             text: String::new(),
             line_starts: Vec::new(),
+            file_class: None,
             found: None,
         })
     }
@@ -537,6 +554,111 @@ impl Highlighter {
         let mut found = Vec::new();
         self.walk(tree.root_node(), 0, false, &mut found);
         found
+    }
+
+    pub fn run_target(&self, line: usize) -> Option<RunTarget> {
+        let tree = self.tree.as_ref()?;
+        self.file_class.as_ref()?;
+        let package = self.package(tree.root_node());
+        let mut class = None;
+        let mut method = None;
+        let mut method_is_test = false;
+        self.find_run_target(
+            tree.root_node(),
+            line,
+            &mut class,
+            &mut method,
+            &mut method_is_test,
+        );
+        let class = class.or_else(|| self.file_class.clone())?;
+        let class = match package {
+            Some(package) if !package.is_empty() => format!("{package}.{class}"),
+            _ => class,
+        };
+        Some(RunTarget {
+            class,
+            method,
+            method_is_test,
+        })
+    }
+
+    fn find_run_target(
+        &self,
+        node: tree_sitter::Node<'_>,
+        line: usize,
+        class: &mut Option<String>,
+        method: &mut Option<String>,
+        method_is_test: &mut bool,
+    ) {
+        let start = self.pos_of(node.start_byte()).line;
+        let end = self.pos_of(node.end_byte()).line;
+        if line < start || line > end {
+            return;
+        }
+        match node.kind() {
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "object_declaration" => {
+                if let Some(name) = self.name_of(node) {
+                    *class = Some(name);
+                }
+            }
+            "function_declaration" | "method_declaration" => {
+                if let Some(name) = self.name_of(node) {
+                    *method = Some(name);
+                }
+                *method_is_test = self.has_test_annotation(node);
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        let children: Vec<tree_sitter::Node<'_>> = node.children(&mut cursor).collect();
+        for child in children {
+            self.find_run_target(child, line, class, method, method_is_test);
+        }
+    }
+
+    fn name_of(&self, node: tree_sitter::Node<'_>) -> Option<String> {
+        let named = node.child_by_field_name("name").or_else(|| {
+            let mut cursor = node.walk();
+            node.children(&mut cursor).find(|child| {
+                matches!(
+                    child.kind(),
+                    "type_identifier" | "simple_identifier" | "identifier"
+                )
+            })
+        })?;
+        named
+            .utf8_text(self.text.as_bytes())
+            .ok()
+            .map(str::to_string)
+    }
+
+    fn package(&self, root: tree_sitter::Node<'_>) -> Option<String> {
+        let mut cursor = root.walk();
+        root.children(&mut cursor).find_map(|child| {
+            if !matches!(child.kind(), "package_header" | "package_declaration") {
+                return None;
+            }
+            let text = self.text.get(child.byte_range())?.trim();
+            let text = text.strip_prefix("package").unwrap_or(text).trim();
+            let text = text.trim_end_matches(';').trim();
+            Some(text.split_whitespace().collect::<String>())
+        })
+    }
+
+    fn has_test_annotation(&self, node: tree_sitter::Node<'_>) -> bool {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .filter(|child| child.kind() == "modifiers")
+            .filter_map(|modifiers| self.text.get(modifiers.byte_range()))
+            .any(|modifiers| {
+                modifiers.contains("@Test")
+                    || modifiers.contains("@ParameterizedTest")
+                    || modifiers.contains("@TestFactory")
+            })
     }
 
     pub fn folds(&self) -> Vec<Fold> {
@@ -1260,5 +1382,73 @@ mod tests {
             Highlighter::spans_of(Path::new("a.txt"), &lines),
             [vec![], vec![]]
         );
+    }
+
+    #[test]
+    fn finds_the_class_and_the_test_around_the_cursor() {
+        let (highlighter, _) = highlighted(
+            "src/test/kotlin/shop/MyTest.kt",
+            "package shop\n\nclass MyTest {\n    @Test\n    fun works() {\n        check(true)\n    }\n\n    fun helper() {}\n}\n",
+        );
+        assert_eq!(
+            highlighter.run_target(4),
+            Some(RunTarget {
+                class: "shop.MyTest".to_string(),
+                method: Some("works".to_string()),
+                method_is_test: true,
+            })
+        );
+        assert_eq!(
+            highlighter.run_target(8),
+            Some(RunTarget {
+                class: "shop.MyTest".to_string(),
+                method: Some("helper".to_string()),
+                method_is_test: false,
+            })
+        );
+        assert_eq!(
+            highlighter.run_target(2),
+            Some(RunTarget {
+                class: "shop.MyTest".to_string(),
+                method: None,
+                method_is_test: false,
+            })
+        );
+    }
+
+    #[test]
+    fn names_the_top_level_code_of_a_kotlin_file_after_the_file() {
+        let (highlighter, _) =
+            highlighted("sample/Launcher.kt", "package sample\n\nfun main() {\n}\n");
+        assert_eq!(
+            highlighter.run_target(2),
+            Some(RunTarget {
+                class: "sample.LauncherKt".to_string(),
+                method: Some("main".to_string()),
+                method_is_test: false,
+            })
+        );
+    }
+
+    #[test]
+    fn finds_a_java_test_too() {
+        let (highlighter, _) = highlighted(
+            "src/test/java/shop/MyTest.java",
+            "package shop;\n\npublic class MyTest {\n    @Test\n    public void works() {}\n}\n",
+        );
+        assert_eq!(
+            highlighter.run_target(4),
+            Some(RunTarget {
+                class: "shop.MyTest".to_string(),
+                method: Some("works".to_string()),
+                method_is_test: true,
+            })
+        );
+    }
+
+    #[test]
+    fn does_not_offer_to_run_code_of_other_languages() {
+        let (highlighter, _) = highlighted("src/main.rs", "fn main() {}\n");
+        assert_eq!(highlighter.run_target(0), None);
     }
 }

@@ -23,7 +23,7 @@ use actions::Actions;
 use buffer::{Buffer, Move, Pos};
 use code::CodeStyle;
 use completion::{Choice, Completions};
-use highlight::{Fold, Highlighter};
+use highlight::{Fold, Highlighter, RunTarget};
 use markdown::Block;
 use outline::{Outcome, Outline};
 use rename::Rename;
@@ -64,6 +64,8 @@ pub struct Editor {
     folded: HashSet<usize>,
     folds_for: Option<((u64, usize), Vec<Fold>)>,
     asks: Vec<Ask>,
+    run_request: Option<RunTarget>,
+    save_request: Option<RunTarget>,
 }
 
 pub enum Ask {
@@ -715,6 +717,14 @@ impl Editor {
         std::mem::take(&mut self.asks)
     }
 
+    pub fn take_run_request(&mut self) -> Option<RunTarget> {
+        self.run_request.take()
+    }
+
+    pub fn take_save_request(&mut self) -> Option<RunTarget> {
+        self.save_request.take()
+    }
+
     pub fn set_actions(&mut self, pos: Pos, items: Vec<Action>) {
         if let Some(actions) = &mut self.actions {
             actions.set(pos, items);
@@ -902,6 +912,8 @@ impl Editor {
         let mut clicked_change = None;
         let mut hovered_change = None;
         let mut toggled = None;
+        let mut run_request = None;
+        let mut save_request = None;
         let mut change_id = self.change_id;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::both()
@@ -916,13 +928,32 @@ impl Editor {
                     ui,
                     id_salt,
                     buffer,
-                    highlighter,
+                    highlighter.as_deref_mut(),
                     rect,
                     visible,
                     code_x,
                     folded.then_some(&rows),
                 );
                 response.context_menu(|ui| {
+                    let run = highlighter
+                        .as_ref()
+                        .and_then(|highlighter| highlighter.run_target(buffer.cursor().line));
+                    if let Some(target) = &run {
+                        let class = target.class.rsplit('.').next().unwrap_or(&target.class);
+                        let label = match (target.method_is_test, &target.method) {
+                            (true, Some(method)) => format!("Run {class}.{method}"),
+                            _ => format!("Run {class}"),
+                        };
+                        if ui.button(label).clicked() {
+                            run_request = Some(target.clone());
+                            ui.close();
+                        }
+                        if ui.button("Save as a run configuration").clicked() {
+                            save_request = Some(target.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
                     let label = if blame_on {
                         "Hide Git Blame"
                     } else {
@@ -1073,6 +1104,12 @@ impl Editor {
                     }
                 }
             });
+        if let Some(target) = run_request {
+            self.run_request = Some(target);
+        }
+        if let Some(target) = save_request {
+            self.save_request = Some(target);
+        }
         let opened = clicked_change.is_some();
         self.change_id = change_id;
         if let Some(start) = toggled

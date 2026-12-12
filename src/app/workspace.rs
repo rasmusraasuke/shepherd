@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::agents::{Agent, Choice, Tuning};
 use crate::editor::file_view::is_within;
 use crate::git::CommitRange;
+use crate::run;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Tab {
@@ -20,6 +21,10 @@ pub enum Tab {
     },
     File(String),
     Terminal(u64),
+    Run {
+        id: u64,
+        configuration: run::Configuration,
+    },
     Agent {
         id: u64,
         agent: Agent,
@@ -45,6 +50,7 @@ impl Tab {
             } => format!("Review: {label}"),
             Tab::File(path) => name(path),
             Tab::Terminal(_) => "Terminal".to_string(),
+            Tab::Run { configuration, .. } => configuration.name.clone(),
             Tab::Agent { agent, .. } => agent.name().to_string(),
         }
     }
@@ -54,7 +60,7 @@ impl Tab {
             Tab::Review(path) => path.as_deref(),
             Tab::CommitReview { path, .. } => path.as_deref(),
             Tab::File(path) => Some(path),
-            Tab::Terminal(_) | Tab::Agent { .. } => None,
+            Tab::Terminal(_) | Tab::Run { .. } | Tab::Agent { .. } => None,
         }
     }
 
@@ -80,7 +86,7 @@ pub enum Closing {
 
 impl Closing {
     fn closes(self, tab: &Tab, clicked: bool) -> bool {
-        let terminal = matches!(tab, Tab::Terminal(_) | Tab::Agent { .. });
+        let terminal = matches!(tab, Tab::Terminal(_) | Tab::Run { .. } | Tab::Agent { .. });
         match self {
             Closing::All => true,
             Closing::Files => matches!(tab, Tab::File(_)),
@@ -330,6 +336,8 @@ pub struct Workspace {
     pub collapsed_changes: BTreeSet<String>,
     pub agent: Choice,
     pub draft_agent: Choice,
+    #[serde(default)]
+    pub run: Option<String>,
     #[serde(skip)]
     pub last_review: Option<Tab>,
 }
@@ -344,6 +352,7 @@ impl Default for Workspace {
             collapsed_changes: BTreeSet::new(),
             agent: Choice::default(),
             draft_agent: Choice::default(),
+            run: None,
             last_review: None,
         }
     }
@@ -390,7 +399,7 @@ impl Workspace {
             .iter()
             .flat_map(|window| window.tabs())
             .filter_map(|tab| match tab {
-                Tab::Terminal(id) | Tab::Agent { id, .. } => Some(*id),
+                Tab::Terminal(id) | Tab::Run { id, .. } | Tab::Agent { id, .. } => Some(*id),
                 _ => None,
             })
             .max()
@@ -402,6 +411,35 @@ impl Workspace {
         let id = self.next_id();
         self.add_tab(window, tabs, Tab::Terminal(id));
         id
+    }
+
+    pub fn open_run(&mut self, configuration: run::Configuration) -> u64 {
+        let id = self.next_id();
+        self.add_tab(0, None, Tab::Run { id, configuration });
+        id
+    }
+
+    pub fn set_run_configuration(&mut self, id: u64, configuration: run::Configuration) -> bool {
+        let tab = self.windows.iter_mut().find_map(|window| {
+            window.tree.tiles.tiles_mut().find_map(|tile| match tile {
+                Tile::Pane(Tab::Run {
+                    id: run_id,
+                    configuration: current,
+                }) if *run_id == id => Some(current),
+                _ => None,
+            })
+        });
+        tab.map(|current| *current = configuration).is_some()
+    }
+
+    pub fn run_tab(&self, name: &str) -> Option<u64> {
+        self.windows
+            .iter()
+            .flat_map(Window::tabs)
+            .find_map(|tab| match tab {
+                Tab::Run { id, configuration } if configuration.name == name => Some(*id),
+                _ => None,
+            })
     }
 
     pub fn open_agent(
@@ -748,6 +786,37 @@ mod tests {
         assert_eq!(workspace.open_terminal(0, None), 2);
         assert_eq!(tabs(&workspace.windows[0]), ["Review", "Terminal"]);
         assert!(is_active(&workspace.windows[0], &Tab::Terminal(2)));
+    }
+
+    fn configuration(name: &str) -> run::Configuration {
+        run::Configuration {
+            name: name.to_string(),
+            kind: run::Kind::Gradle {
+                tasks: Vec::new(),
+                arguments: Vec::new(),
+            },
+            working_directory: None,
+            env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn opens_run_tabs_that_share_their_ids_and_survive_a_restart() {
+        let mut workspace = Workspace::default();
+        let id = workspace.open_run(configuration("All tests"));
+        assert_eq!(id, 1);
+        assert_eq!(workspace.run_tab("All tests"), Some(1));
+        assert_eq!(workspace.open_terminal(0, None), 2);
+        assert_eq!(workspace.open_run(configuration("Run app")), 3);
+
+        let restored = Workspace::from_json(&workspace.to_json()).unwrap();
+        let tab = |id: u64, name: &str| Tab::Run {
+            id,
+            configuration: configuration(name),
+        };
+        assert!(restored.windows[0].tabs().contains(&&tab(1, "All tests")));
+        assert!(restored.windows[0].tabs().contains(&&tab(3, "Run app")));
+        assert_eq!(restored.run_tab("Run app"), Some(3));
     }
 
     #[test]

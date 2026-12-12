@@ -7,6 +7,8 @@ pub enum Icon {
     History,
     Keys,
     More,
+    Play,
+    Stop,
     Folder { open: bool },
     File(FileType),
 }
@@ -203,6 +205,14 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
                 painter.circle_filled(at(x, 9.0), 1.4 * scale, color);
             }
         }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(4.5, 2.5), at(15.5, 9.0), at(4.5, 15.5)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Stop => block((4.5, 4.5), (15.5, 15.5), color),
         Icon::Folder { open: false } => line(&[
             (1.5, 4.0),
             (6.5, 4.0),

@@ -5,19 +5,20 @@ mod text;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::event_loop::EventLoop;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::tty::{self, Shell};
+use alacritty_terminal::tty::Shell;
 use eframe::egui;
 
 use crate::agents::images;
 use crate::agents::{self, Agent, Start, Tuning};
 use crate::editor::code::CodeStyle;
+use crate::run::Launch;
 use input::paste_bytes;
 use paint::screen_text;
 use session::Terminal;
@@ -26,16 +27,21 @@ const PADDING: f32 = 4.0;
 
 type ClipboardAnswer = Arc<dyn Fn(&str) -> String + Sync + Send>;
 
-type Worker = std::thread::JoinHandle<(
-    EventLoop<tty::Pty, Listener>,
-    alacritty_terminal::event_loop::State,
-)>;
-
 const BUSY: Duration = Duration::from_millis(1500);
 
 const ECHO: Duration = Duration::from_millis(1000);
 
 const STOP_WAIT: Duration = Duration::from_millis(300);
+
+const RUN_STOP_GRACE: Duration = Duration::from_secs(5);
+
+const CLIENT_STOP_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) const RUN_VARIABLE: &str = "SHEPHERD_RUN_ID";
+
+pub(super) const DAEMON_VARIABLE: &str = "SHEPHERD_DAEMON_FILE";
+
+static SPAWNED_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Activity {
@@ -176,6 +182,25 @@ impl Terminals {
     pub fn start(&mut self, id: u64, prompt: Prompt) {
         self.starts.insert(id, prompt);
         self.focus(id);
+    }
+
+    pub fn rerun(&mut self, id: u64) {
+        if let Some(Ok(terminal)) = self.terminals.get_mut(&id) {
+            terminal.restart = true;
+        }
+    }
+
+    pub fn stop(&mut self, id: u64) {
+        if let Some(Ok(terminal)) = self.terminals.get_mut(&id) {
+            terminal.stop();
+        }
+    }
+
+    pub fn is_running(&self, id: u64) -> bool {
+        self.terminals
+            .get(&id)
+            .and_then(|terminal| terminal.as_ref().ok())
+            .is_some_and(|terminal| !terminal.stopping && terminal.activity != Activity::Ended)
     }
 
     pub fn run_background(
@@ -336,7 +361,7 @@ impl Terminals {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, id: u64) {
-        self.show(ui, id, None);
+        self.show(ui, id, None, None);
     }
 
     pub fn agent_ui(
@@ -347,7 +372,11 @@ impl Terminals {
         session: &str,
         tuning: &Tuning,
     ) -> Option<String> {
-        self.show(ui, id, Some((agent, session, tuning)))
+        self.show(ui, id, Some((agent, session, tuning)), None)
+    }
+
+    pub fn run_ui(&mut self, ui: &mut egui::Ui, id: u64, launch: &Launch) {
+        self.show(ui, id, None, Some(launch));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -356,15 +385,35 @@ impl Terminals {
         id: u64,
         agent: Option<(Agent, &str, &Tuning)>,
         start: Start,
+        run: Option<&Launch>,
         size: Size,
         style: &CodeStyle,
         ctx: &egui::Context,
         focus: bool,
     ) -> Result<Terminal, String> {
         let mut env = self.env.clone();
+        let mut directory = self.root.clone();
+        let mut run_id = None;
+        let mut daemon_file = None;
         let resumed = agent.is_some() && matches!(start, Start::Continue);
-        let shell = match agent {
-            Some((agent, session, tuning)) => {
+        let shell = match (run, agent) {
+            (Some(launch), _) => {
+                env.extend(launch.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let seed = SPAWNED_RUNS.fetch_add(1, Ordering::SeqCst);
+                let marker = format!("{}-{id}-{seed}", std::process::id());
+                env.insert(RUN_VARIABLE.to_string(), marker.clone());
+                run_id = Some(marker);
+                let file = std::env::temp_dir().join(format!(
+                    "shepherd-daemon-{}-{id}-{seed}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_file(&file);
+                env.insert(DAEMON_VARIABLE.to_string(), file.display().to_string());
+                daemon_file = Some(file);
+                directory = launch.directory.clone();
+                Some(Shell::new(launch.program.clone(), launch.arguments.clone()))
+            }
+            (None, Some((agent, session, tuning))) => {
                 let command = agent.command(session, start, self.guide.as_deref(), tuning);
                 env.extend(command.env);
                 env.extend(self.agent_env.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -375,11 +424,14 @@ impl Terminals {
                     command.args,
                 ))
             }
-            None => self.shell.clone(),
+            (None, None) => self.shell.clone(),
         };
-        let mut terminal = Terminal::spawn(&self.root, shell, env, size, style, ctx, focus)?;
+        let mut terminal = Terminal::spawn(&directory, shell, env, size, style, ctx, focus)?;
         terminal.agent = agent.map(|(agent, _, _)| agent);
         terminal.resumed = resumed;
+        terminal.run = run.cloned();
+        terminal.run_id = run_id;
+        terminal.daemon_file = daemon_file;
         Ok(terminal)
     }
 
@@ -388,6 +440,7 @@ impl Terminals {
         ui: &mut egui::Ui,
         id: u64,
         agent: Option<(Agent, &str, &Tuning)>,
+        run: Option<&Launch>,
     ) -> Option<String> {
         let size = egui::TextStyle::Monospace.resolve(ui.style()).size;
         let fonts_ready = text::fonts_ready(ui.ctx(), self.system_fonts);
@@ -403,7 +456,7 @@ impl Terminals {
                 None => Start::Continue,
             };
             let focus = self.focus_on_start.remove(&id);
-            let mut terminal = self.spawn(id, agent, start, size, &style, ui.ctx(), focus);
+            let mut terminal = self.spawn(id, agent, start, run, size, &style, ui.ctx(), focus);
             if let (Ok(terminal), Some(pending)) = (&mut terminal, pending) {
                 terminal.images = pending.images;
             }
@@ -428,6 +481,11 @@ impl Terminals {
                 } else {
                     None
                 };
+                let launch = if terminal.restart {
+                    run.cloned().or_else(|| terminal.run.clone())
+                } else {
+                    None
+                };
                 if let Some(start) = again {
                     let fresh = matches!(start, Start::New(_));
                     let session = match (agent, fresh) {
@@ -441,7 +499,16 @@ impl Terminals {
                         Some(Ok(old)) => std::mem::take(&mut old.images),
                         _ => Vec::new(),
                     };
-                    let mut terminal = self.spawn(id, target, start, size, &style, ui.ctx(), true);
+                    let mut terminal = self.spawn(
+                        id,
+                        target,
+                        start,
+                        launch.as_ref(),
+                        size,
+                        &style,
+                        ui.ctx(),
+                        true,
+                    );
                     if let Ok(terminal) = &mut terminal {
                         terminal.images = images;
                     }

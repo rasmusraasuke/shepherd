@@ -9,6 +9,7 @@ mod lsp;
 mod panels;
 mod projects;
 mod review;
+mod run;
 mod settings;
 mod terminal;
 #[cfg(test)]

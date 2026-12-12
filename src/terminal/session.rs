@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
@@ -18,7 +18,8 @@ use eframe::egui::{self, Event, EventFilter, Key, Modifiers, Sense, Vec2};
 use super::input::{dropped_images, key_bytes, mouse_bytes, paste_bytes};
 use super::paint::{Palette, paint, screen_text};
 use super::{
-    Activity, BUSY, ClipboardAnswer, ECHO, Listener, Output, PADDING, Size, Worker, size_for,
+    Activity, BUSY, CLIENT_STOP_GRACE, ClipboardAnswer, ECHO, Listener, Output, PADDING,
+    RUN_STOP_GRACE, RUN_VARIABLE, Size, size_for,
 };
 use crate::agents::Agent;
 use crate::agents::images;
@@ -28,7 +29,6 @@ pub(super) struct Terminal {
     pub(super) term: Arc<FairMutex<Term<Listener>>>,
     notifier: Notifier,
     events: Receiver<TermEvent>,
-    worker: Option<Worker>,
     pub(super) child: u32,
     pub(super) title: Option<String>,
     output: Arc<Mutex<Output>>,
@@ -43,6 +43,10 @@ pub(super) struct Terminal {
     mouse_button: Option<u8>,
     mouse_cell: Option<(usize, usize)>,
     pub(super) restart: bool,
+    pub(super) stopping: bool,
+    pub(super) run: Option<crate::run::Launch>,
+    pub(super) run_id: Option<String>,
+    pub(super) daemon_file: Option<PathBuf>,
     pub(super) agent: Option<Agent>,
     pub(super) resumed: bool,
     pub(super) images: Vec<PathBuf>,
@@ -117,12 +121,11 @@ impl Terminal {
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)
             .map_err(|e| format!("Cannot start the terminal: {e}"))?;
         let notifier = Notifier(event_loop.channel());
-        let worker = event_loop.spawn();
+        let _worker = event_loop.spawn();
         Ok(Self {
             term,
             notifier,
             events,
-            worker: Some(worker),
             child,
             title: None,
             output,
@@ -137,6 +140,10 @@ impl Terminal {
             mouse_button: None,
             mouse_cell: None,
             restart: false,
+            stopping: false,
+            run: None,
+            run_id: None,
+            daemon_file: None,
             agent: None,
             resumed: false,
             images: Vec::new(),
@@ -524,9 +531,12 @@ impl Terminal {
                     .max_rect(place)
                     .layout(egui::Layout::right_to_left(egui::Align::Max)),
                 |ui| {
-                    let (ended, again) = match self.agent {
-                        Some(agent) => (format!("{} has ended", agent.name()), "Start again"),
-                        None => ("The process has ended".to_string(), "Restart"),
+                    let (ended, again) = match (self.run.is_some(), self.agent) {
+                        (true, _) => ("The run has ended".to_string(), "Rerun"),
+                        (false, Some(agent)) => {
+                            (format!("{} has ended", agent.name()), "Start again")
+                        }
+                        (false, None) => ("The process has ended".to_string(), "Restart"),
                     };
                     self.restart |= ui.button(again).on_hover_text("Enter").clicked();
                     ui.weak(ended);
@@ -546,18 +556,231 @@ impl Drop for Terminal {
 
 impl Terminal {
     pub(super) fn stop(&mut self) {
-        if self.worker.take().is_none() {
+        if self.stopping {
             return;
         }
-        let _ = self.notifier.0.send(Msg::Shutdown);
-        unsafe {
-            libc::kill(-(self.child as libc::pid_t), libc::SIGHUP);
-        }
+        self.stopping = true;
+        let ended = self.output.lock().is_ok_and(|output| output.ended);
+        let pid = self.child as libc::pid_t;
+        let run_id = self.run_id.clone();
+        let daemon_file = self.daemon_file.clone();
+        let targets = if ended {
+            Vec::new()
+        } else {
+            daemon_targets(daemon_file.as_deref())
+        };
+        let output = self.output.clone();
+        let notifier = self.notifier.0.clone();
+        std::thread::spawn(move || {
+            let mut targets = targets;
+            if targets.is_empty()
+                && let Some(run_id) = &run_id
+            {
+                targets = outside_marked(RUN_VARIABLE, run_id, pid);
+            }
+            if !targets.is_empty() {
+                for pid in &targets {
+                    signal_process(*pid, libc::SIGTERM);
+                }
+                let start = Instant::now();
+                while start.elapsed() < RUN_STOP_GRACE
+                    && targets.iter().any(|pid| process_alive(*pid))
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                for pid in &targets {
+                    if process_alive(*pid) {
+                        signal_process(*pid, libc::SIGKILL);
+                    }
+                }
+                let start = Instant::now();
+                while alive(pid) && start.elapsed() < CLIENT_STOP_GRACE {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            for (delay, signal) in [
+                (Duration::ZERO, libc::SIGINT),
+                (Duration::from_millis(400), libc::SIGTERM),
+                (Duration::from_millis(1200), libc::SIGKILL),
+            ] {
+                if !alive(pid) {
+                    break;
+                }
+                std::thread::sleep(delay);
+                if !alive(pid) {
+                    break;
+                }
+                signal_group(pid, signal);
+            }
+            if let Some(run_id) = &run_id {
+                signal_marked(RUN_VARIABLE, run_id, libc::SIGKILL);
+            }
+            if let Some(path) = &daemon_file {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Ok(mut output) = output.lock() {
+                output.ended = true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = notifier.send(Msg::Shutdown);
+        });
     }
 
     pub(super) fn kill(&self) {
-        unsafe {
-            libc::kill(-(self.child as libc::pid_t), libc::SIGKILL);
+        let ended = self.output.lock().is_ok_and(|output| output.ended);
+        if !ended {
+            for pid in daemon_targets(self.daemon_file.as_deref()) {
+                signal_process(pid, libc::SIGKILL);
+            }
+        }
+        signal_group(self.child as libc::pid_t, libc::SIGKILL);
+        if let Some(run_id) = &self.run_id {
+            signal_marked(RUN_VARIABLE, run_id, libc::SIGKILL);
+        }
+        if let Some(path) = &self.daemon_file {
+            let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    unsafe { libc::kill(-pid, 0) == 0 }
+}
+
+fn process_alive(pid: libc::pid_t) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn signal_process(pid: libc::pid_t, signal: libc::c_int) {
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
+    unsafe {
+        libc::kill(-pid, signal);
+    }
+}
+
+fn signal_marked(name: &str, value: &str, signal: libc::c_int) {
+    for pid in marked(name, value) {
+        signal_process(pid, signal);
+    }
+}
+
+fn outside_marked(name: &str, value: &str, group: libc::pid_t) -> Vec<libc::pid_t> {
+    marked(name, value)
+        .into_iter()
+        .filter(|pid| process_group(*pid) != Some(group))
+        .collect()
+}
+
+fn marked(name: &str, value: &str) -> Vec<libc::pid_t> {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["eww", "-ax"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    marked_in(&String::from_utf8_lossy(&output.stdout), name, value)
+}
+
+pub(super) fn marked_in(listing: &str, name: &str, value: &str) -> Vec<libc::pid_t> {
+    let marker = format!("{name}={value}");
+    let own = std::process::id() as libc::pid_t;
+    listing
+        .lines()
+        .filter(|line| !line.contains("org.gradle.launcher.daemon.bootstrap.GradleDaemon"))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid: libc::pid_t = words.next()?.parse().ok()?;
+            (pid != own && words.any(|word| word == marker)).then_some(pid)
+        })
+        .collect()
+}
+
+fn process_group(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+fn daemon_targets(file: Option<&Path>) -> Vec<libc::pid_t> {
+    let Some(daemon) = file.and_then(read_daemon) else {
+        return Vec::new();
+    };
+    descendants(&process_table(), daemon)
+}
+
+fn read_daemon(file: &Path) -> Option<libc::pid_t> {
+    let pid: libc::pid_t = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+    let output = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .contains("org.gradle.launcher.daemon.bootstrap.GradleDaemon")
+        .then_some(pid)
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(super) struct Process {
+    pub pid: libc::pid_t,
+    pub parent: libc::pid_t,
+    pub command: String,
+}
+
+fn process_table() -> Vec<Process> {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-o", "pid=,ppid=,command=", "-ax"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    process_table_in(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub(super) fn process_table_in(listing: &str) -> Vec<Process> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let parent = words.next()?.parse().ok()?;
+            Some(Process {
+                pid,
+                parent,
+                command: words.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn descendants(table: &[Process], root: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        for process in table.iter().filter(|process| process.parent == parent) {
+            stack.push(process.pid);
+            if !is_gradle_process(&process.command) {
+                found.push(process.pid);
+            }
+        }
+    }
+    found
+}
+
+fn is_gradle_process(command: &str) -> bool {
+    [
+        "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+        "org.gradle.process.internal.worker.GradleWorkerMain",
+        "org.jetbrains.kotlin.daemon.KotlinCompileDaemon",
+        "KotlinCompileDaemon",
+        "GradleWrapperMain",
+    ]
+    .iter()
+    .any(|marker| command.contains(marker))
 }

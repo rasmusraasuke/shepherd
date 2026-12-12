@@ -585,3 +585,174 @@ fn leaves_a_plain_terminal_alone_when_pictures_are_pasted_or_dropped() {
     assert!(input.is_empty(), "{input:?}");
     assert!(image_files(&dir.path().join("images")).is_empty());
 }
+
+#[test]
+fn stops_the_program_of_a_terminal() {
+    let (mut harness, _dir) = harness(
+        "terminal-stop",
+        "trap '' HUP; echo ready; while true; do sleep 0.1; done",
+    );
+    wait_for_screen(&mut harness, "ready");
+    let pid = harness.state().terminals[&1].as_ref().unwrap().child as libc::pid_t;
+
+    harness.state_mut().stop(1);
+
+    let start = Instant::now();
+    while unsafe { libc::kill(pid, 0) } != -1 {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the program is still there"
+        );
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait(&mut harness, "end", |harness| {
+        harness.state().activity(1) == Some(Activity::Ended)
+    });
+}
+
+fn run_harness(name: &str, script: &str) -> (Harness<'static, Terminals>, TempDir) {
+    let dir = TempDir::new(name);
+    let launch = crate::run::Launch {
+        program: "/bin/sh".to_string(),
+        arguments: vec!["-c".to_string(), script.to_string()],
+        directory: dir.path().to_path_buf(),
+        env: Default::default(),
+    };
+    let mut terminals = Terminals::new(dir.path().to_path_buf());
+    terminals.image_dir = dir.path().join("images");
+    let harness = Harness::builder()
+        .with_size(Vec2::new(600.0, 400.0))
+        .with_max_steps(8)
+        .build_ui_state(
+            move |ui, terminals: &mut Terminals| terminals.run_ui(ui, 1, &launch),
+            terminals,
+        );
+    (harness, dir)
+}
+
+#[test]
+fn stops_a_process_that_left_the_terminal_group() {
+    let (mut harness, dir) = run_harness(
+        "terminal-stop-detached",
+        "python3 -c 'import os,sys,time; os.setsid(); open(sys.argv[1],\"w\").write(str(os.getpid())); time.sleep(60)' detached.pid & echo ready; wait",
+    );
+    wait_for_screen(&mut harness, "ready");
+    let path = dir.path().join("detached.pid");
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid: libc::pid_t = fs::read_to_string(&path).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+    harness.state_mut().stop(1);
+
+    let start = Instant::now();
+    while unsafe { libc::kill(pid, 0) } != -1 {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the detached program is still there"
+        );
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait(&mut harness, "end", |harness| {
+        harness.state().activity(1) == Some(Activity::Ended)
+    });
+}
+
+#[test]
+fn picks_the_processes_that_carry_the_run_marker() {
+    let listing = "\
+  PID   TT  STAT      TIME COMMAND
+  111   ??  S      0:00.10 /bin/sh TERM=xterm SHEPHERD_RUN_ID=77-1 PATH=/usr/bin
+  222   ??  S      0:00.10 /bin/sh TERM=xterm SHEPHERD_RUN_ID=77-2 PATH=/usr/bin
+  333   ??  S      0:00.10 /bin/sh TERM=xterm PATH=/usr/bin
+";
+    assert_eq!(
+        super::session::marked_in(listing, "SHEPHERD_RUN_ID", "77-1"),
+        [111]
+    );
+    assert!(super::session::marked_in(listing, "SHEPHERD_RUN_ID", "77-9").is_empty());
+}
+
+#[test]
+fn shutting_the_editor_down_ends_a_process_that_left_the_terminal_group() {
+    let (mut harness, dir) = run_harness(
+        "terminal-shutdown-detached",
+        "python3 -c 'import os,sys,time; os.setsid(); open(sys.argv[1],\"w\").write(str(os.getpid())); time.sleep(60)' detached.pid & echo ready; wait",
+    );
+    wait_for_screen(&mut harness, "ready");
+    let path = dir.path().join("detached.pid");
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid: libc::pid_t = fs::read_to_string(&path).unwrap().trim().parse().unwrap();
+
+    harness.state_mut().shutdown();
+
+    let start = Instant::now();
+    while unsafe { libc::kill(pid, 0) } != -1 {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the detached program is still there"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn lets_a_run_shut_itself_down_and_show_its_logs() {
+    let (mut harness, dir) = run_harness(
+        "terminal-stop-graceful",
+        "python3 -c 'import os,signal,sys,time\ndef bye(n, f):\n    print(\"SHUTTING DOWN\", flush=True)\n    sys.exit(0)\nos.setsid()\nopen(sys.argv[1],\"w\").write(str(os.getpid()))\nsignal.signal(signal.SIGTERM, bye)\nwhile True: time.sleep(1)' graceful.pid & echo ready; wait",
+    );
+    wait_for_screen(&mut harness, "ready");
+    let path = dir.path().join("graceful.pid");
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    harness.state_mut().stop(1);
+
+    wait_for_screen(&mut harness, "SHUTTING DOWN");
+    wait(&mut harness, "end", |harness| {
+        harness.state().activity(1) == Some(Activity::Ended)
+    });
+}
+
+#[test]
+fn leaves_the_gradle_daemon_alone_when_it_carries_the_marker() {
+    let listing = "\
+  111   ??  S      0:00.10 /bin/sh SHEPHERD_RUN_ID=77-1 PATH=/usr/bin
+  222   ??  S      0:00.10 java org.gradle.launcher.daemon.bootstrap.GradleDaemon SHEPHERD_RUN_ID=77-1 PATH=/usr/bin
+";
+    assert_eq!(
+        super::session::marked_in(listing, "SHEPHERD_RUN_ID", "77-1"),
+        [111]
+    );
+}
+
+#[test]
+fn finds_the_programs_a_build_started_under_its_daemon() {
+    let listing = "\
+  100  1 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.9.4
+  101 100 java org.gradle.process.internal.worker.GradleWorkerMain
+  102 100 sh -c echo APP START
+  103 102 java -cp app.jar demo.MainKt
+  200  1 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.7.0
+  201 200 java other.ProjectKt
+";
+    let table = super::session::process_table_in(listing);
+    assert_eq!(table[2].command, "sh -c echo APP START");
+    assert_eq!(super::session::descendants(&table, 100), [102, 103]);
+}

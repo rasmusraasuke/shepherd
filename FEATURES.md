@@ -252,6 +252,40 @@ Everything Shepherd does today. [README.md](README.md) has the short tour.
   stops, the dot turns orange, until the terminal gets the keyboard again: an agent is done,
   or waits for an answer.
 
+## Runs
+
+- **Configurations in the repository.** A run configuration is a JSON file in
+  `.shepherd/run`, named after the file, so it is committed and shared like the code. Its
+  `type` is `gradle` (tasks and script arguments), `application` (a main class, its module,
+  arguments and VM options), `test` (a class, optionally a method, and its module) or
+  `command` (a program and its arguments); `working_directory`, a path from the project
+  root, and `env` apply to all of them.
+- **IntelliJ configurations.** The configurations in `.idea/runConfigurations` and `.run`
+  are read too, in their XML: Gradle tasks, JUnit and Kotlin/Java application
+  configurations and npm scripts. Module names become Gradle project paths
+  (`shop.app.main` is `:app`) and `$PROJECT_DIR$` means the project root. A configuration
+  of our own with the same name wins.
+- **Run button and picker.** The name in the title bar picks the configuration and the play
+  button runs it: again in its tab if it is already open, otherwise in a new one. The menu
+  of the + in a tab bar lists the same configurations.
+- **Running tabs.** A run opens as a tab of its own, running the program in the project
+  directory. Several run at once. The tab keeps its configuration, so it comes back after a
+  restart. The stop button ends the process and the play button runs it again; when it ends,
+  Enter or *Rerun* starts it again. A stop asks the program to end first, so its shutdown and
+  Gradle's result still show in the tab, which then says it exited. Stopping, and quitting the
+  editor, also ends programs the run started elsewhere, such as through Gradle's daemon.
+- **Applications through Gradle.** A main class runs as a `JavaExec` task of its module,
+  with the arguments and VM options, so no classpath has to be guessed. The task is added
+  by an init script and runs through the project's wrapper, or `gradle` on the `PATH`.
+- **Tests from the editor.** A right click in a Kotlin or Java file offers *Run
+  <class>.<method>* for a test and *Run <class>* for the class or the main class. The
+  configuration stays temporary until *Save as a run configuration* puts it in
+  `.shepherd/run`. Failures and stack traces in a run's output are listed above the
+  terminal; a click opens the file at the line.
+- **Agents.** `shepherd ctl runs` lists the configurations and what they are doing,
+  `shepherd ctl run <name>` starts one, and `shepherd ctl run-output <name>` shows its
+  terminal.
+
 ## Agents
 
 - **Agent tabs.** Claude Code and Opencode are found on the `PATH`. *New agent* from the + at
@@ -555,6 +589,9 @@ Work that is already committed is reviewed in the same view as work in the worki
   | `shepherd ctl ci` | How the GitHub Actions workflows of the branch went, with the jobs still running, the failed jobs, steps and the end of their logs |
   | `shepherd ctl terminals` | The terminals and what their programs are doing |
   | `shepherd ctl terminal <id>` | What a terminal or Agent tab shows |
+  | `shepherd ctl runs` | The run configurations and what they are doing |
+  | `shepherd ctl run <name>` | Starts a run configuration |
+  | `shepherd ctl run-output <name>` | What the terminal of a run configuration shows |
   | `shepherd ctl open <path>[:<line>[-<line>]]` | Opens a file, selecting the lines |
   | `shepherd ctl review [<path>]` | Shows a file's changes for review, or the next file to review |
   | `shepherd ctl commit-message <message>` | Puts a commit message into the editor, for the user to commit with |
