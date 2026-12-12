@@ -46,7 +46,7 @@ It is a native desktop editor built around that loop.
 - **Quiet by design.** No toolbar and no status bar. One calm palette in dark and light, the
   platform's fonts, and the code taking the rest.
 
-The full list is in [FEATURES.md](FEATURES.md). The road ahead is in [PLAN.md](PLAN.md).
+The full list is in [FEATURES.md](FEATURES.md).
 
 ## Install
 
