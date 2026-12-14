@@ -527,7 +527,7 @@ mod tests {
         let items: Vec<Item> = shown.flow.activity(ui.ctx()).into_iter().collect();
         let (area, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
-        if status::ui(ui, &items, area).is_some() {
+        if status::ui(ui, &items, area, egui::Align::Center).is_some() {
             shown.flow.dismiss();
         }
         let branch = shown.flow.branch_ui(ui).map(Outcome::Run);

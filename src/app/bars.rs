@@ -20,7 +20,9 @@ const ACTIVITY_ROW: f32 = 40.0;
 
 const STATUS_WIDTH: f32 = 480.0;
 
-const STATUS_GAP: f32 = 16.0;
+const STATUS_GAP: f32 = 8.0;
+
+const STATUS_BAR_HEIGHT: f32 = 24.0;
 
 const RUN_GAP: f32 = 8.0;
 
@@ -86,7 +88,7 @@ impl App {
                     );
                     right = response.response.rect.left() - RUN_GAP;
                 }
-                self.status_ui(ui, bar, left, right);
+                self.git_activity_ui(ui, bar, left, right);
                 if let Some(op) = op {
                     self.content.run(op, ui.ctx());
                 }
@@ -104,10 +106,21 @@ impl App {
         }
     }
 
-    fn statuses(&mut self, ctx: &egui::Context) -> (Vec<status::Item>, bool) {
-        let git = self.content.flow.activity(ctx);
-        let first_is_git = git.is_some();
-        let mut items: Vec<status::Item> = git.into_iter().collect();
+    fn git_activity_ui(&mut self, ui: &mut egui::Ui, bar: egui::Rect, left: f32, right: f32) {
+        let items: Vec<status::Item> = self.content.flow.activity(ui.ctx()).into_iter().collect();
+        let start = left + STATUS_GAP;
+        let end = (start + STATUS_WIDTH).min(right - STATUS_GAP);
+        if end <= start {
+            return;
+        }
+        let area = egui::Rect::from_x_y_ranges(start..=end, bar.y_range());
+        if status::ui(ui, &items, area, egui::Align::Min).is_some() {
+            self.content.flow.dismiss();
+        }
+    }
+
+    pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let mut items = Vec::new();
         if let update::Phase::Downloading(release) = self.updates.phase() {
             items.push(status::Item::busy(format!(
                 "Downloading Shepherd {}…",
@@ -115,23 +128,18 @@ impl App {
             )));
         }
         items.extend(self.content.open_files.statuses());
-        (items, first_is_git)
-    }
-
-    fn status_ui(&mut self, ui: &mut egui::Ui, bar: egui::Rect, left: f32, right: f32) {
-        let (items, first_is_git) = self.statuses(ui.ctx());
-        let middle = egui::pos2(ui.ctx().content_rect().center().x, bar.center().y);
-        let centered = egui::Rect::from_center_size(middle, egui::vec2(STATUS_WIDTH, bar.height()));
-        let start = left + STATUS_GAP;
-        let end = right - STATUS_GAP;
-        let area = if centered.left() >= start && centered.right() <= end {
-            centered
-        } else {
-            egui::Rect::from_x_y_ranges(start..=(start + STATUS_WIDTH).min(end), bar.y_range())
-        };
-        if status::ui(ui, &items, area) == Some(0) && first_is_git {
-            self.content.flow.dismiss();
-        }
+        egui::Panel::bottom("status")
+            .resizable(false)
+            .exact_size(STATUS_BAR_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(8, 0)),
+            )
+            .show(ui, |ui| {
+                let area = ui.max_rect();
+                status::ui(ui, &items, area, egui::Align::Max);
+            });
     }
 
     pub(super) fn update_bar(&mut self, ui: &mut egui::Ui) {

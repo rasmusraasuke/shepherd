@@ -1535,6 +1535,25 @@ fn step_until(harness: &mut Harness<'static, App>, done: impl Fn(&Harness<'stati
 }
 
 #[test]
+fn shows_git_activity_next_to_the_pull_and_push_buttons() {
+    let (mut harness, _dir) = harness("git-activity");
+    harness
+        .state_mut()
+        .content
+        .flow
+        .fail("Pushing failed".to_string());
+    harness.run_steps(2);
+    let activity = harness.get_by_label("Pushing failed").rect();
+    let branch = harness.state().content.flow.status().branch.clone();
+    let branch = harness
+        .get_by_role_and_label(egui::Role::Button, &branch)
+        .rect();
+    assert!(activity.left() > branch.right());
+    assert!(activity.left() < branch.right() + 120.0);
+    assert!(activity.top() >= branch.top() - 4.0 && activity.bottom() <= branch.bottom() + 4.0);
+}
+
+#[test]
 fn shows_what_the_language_server_knows_about_the_code() {
     use serde_json::json;
 
@@ -1550,13 +1569,9 @@ fn shows_what_the_language_server_knows_about_the_code() {
     let status = harness
         .get_by_label("Starting the Rust language server…")
         .rect();
-    let branch = harness.state().content.flow.status().branch.clone();
-    let branch = harness
-        .get_by_role_and_label(egui::Role::Button, &branch)
-        .rect();
-    assert!(status.left() > branch.right());
-    assert!(status.top() >= branch.top() - 4.0 && status.bottom() <= branch.bottom() + 4.0);
     let editor_while_starting = harness.get_by_label("Editor").rect();
+    assert!(status.top() >= editor_while_starting.bottom());
+    assert!(status.right() > 900.0);
     peer.answer_initialize();
     run_until(&mut harness, |harness| {
         harness

@@ -58,7 +58,12 @@ impl Item {
     }
 }
 
-pub fn ui(ui: &mut egui::Ui, items: &[Item], area: egui::Rect) -> Option<usize> {
+pub fn ui(
+    ui: &mut egui::Ui,
+    items: &[Item],
+    area: egui::Rect,
+    align: egui::Align,
+) -> Option<usize> {
     let first = items.first()?;
     let more = items.len() - 1;
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -78,7 +83,11 @@ pub fn ui(ui: &mut egui::Ui, items: &[Item], area: egui::Rect) -> Option<usize> 
     job.wrap = egui::text::TextWrapping::truncate_at_width(room);
     let galley = painter.layout_job(job);
     let width = PADDING * 2.0 + ICON + GAP + galley.size().x + badge_width;
-    let rect = egui::Rect::from_center_size(area.center(), egui::vec2(width, HEIGHT));
+    let x = align.align_size_within_range(width, area.x_range());
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(x.min, area.center().y - HEIGHT / 2.0),
+        egui::vec2(width, HEIGHT),
+    );
     let response = ui
         .interact(rect, ui.scope_id().with("status"), egui::Sense::click())
         .on_hover_text(if more > 0 {
@@ -186,7 +195,7 @@ mod tests {
                 |ui, shown: &mut Shown| {
                     let area =
                         egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 30.0));
-                    if let Some(index) = super::ui(ui, &shown.items, area) {
+                    if let Some(index) = super::ui(ui, &shown.items, area, egui::Align::Center) {
                         shown.dismissed = Some(index);
                     }
                 },

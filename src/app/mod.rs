@@ -742,6 +742,7 @@ impl App {
             self.show_keys = !self.show_keys;
         }
         self.title_bar(ui);
+        self.status_bar(ui);
         egui::Panel::left("activity")
             .resizable(false)
             .exact_size(ACTIVITY_WIDTH)
