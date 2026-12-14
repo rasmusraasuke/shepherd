@@ -20,6 +20,10 @@ impl Peer {
             .expect("no message from the editor")
     }
 
+    pub fn try_next(&mut self) -> Option<Value> {
+        self.messages.try_recv().ok()
+    }
+
     pub fn send(&mut self, message: Value) {
         transport::write(&mut self.writer, &message).unwrap();
     }
@@ -107,7 +111,7 @@ fn next_while_polling(lsp: &mut Lsp, peer: &mut Peer) -> Value {
     let start = Instant::now();
     loop {
         lsp.poll();
-        if let Ok(message) = peer.messages.try_recv() {
+        if let Some(message) = peer.try_next() {
             return message;
         }
         assert!(start.elapsed() < Duration::from_secs(5), "timed out");

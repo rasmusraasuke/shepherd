@@ -1192,10 +1192,26 @@ fn stages_only_the_lines_named_when_a_hunk_mixes_changes() {
     );
 }
 
-fn next_message(peer: &mut crate::lsp::tests::Peer, method: &str) -> serde_json::Value {
-    std::iter::repeat_with(|| peer.next())
-        .find(|message| message["method"] == method)
-        .unwrap()
+fn next_message(
+    harness: &mut Harness<'static, Shown>,
+    peer: &mut crate::lsp::tests::Peer,
+    method: &str,
+) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    loop {
+        match peer.try_next() {
+            Some(message) if message["method"] == method => return message,
+            Some(_) => {}
+            None => {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "no {method} from the editor"
+                );
+                poll_language_server(harness);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn poll_language_server(harness: &mut Harness<'static, Shown>) {
@@ -1233,11 +1249,8 @@ fn with_language_server(name: &str) -> (Harness<'static, Shown>, TempDir, crate:
         .connect_language_server("Rust", server);
     poll_language_server(&mut harness);
     peer.answer_initialize();
-    for _ in 0..6 {
-        poll_language_server(&mut harness);
-    }
-    next_message(&mut peer, "initialized");
-    next_message(&mut peer, "textDocument/didOpen");
+    next_message(&mut harness, &mut peer, "initialized");
+    next_message(&mut harness, &mut peer, "textDocument/didOpen");
     (harness, dir, peer)
 }
 
@@ -1302,7 +1315,7 @@ fn goes_to_the_definition_and_finds_the_usages_of_a_changed_line() {
     let (mut harness, dir, mut peer) = with_language_server("review-definition");
     let pos = on_added_line(&harness, 14.0);
     click_with_command(&mut harness, pos);
-    let request = next_message(&mut peer, "textDocument/definition");
+    let request = next_message(&mut harness, &mut peer, "textDocument/definition");
     assert_eq!(request["params"]["position"]["line"], 0);
     assert_eq!(request["params"]["position"]["character"], 13);
     peer.send(
@@ -1324,7 +1337,7 @@ fn goes_to_the_definition_and_finds_the_usages_of_a_changed_line() {
 
     harness.key_press_modifiers(egui::Modifiers::ALT, Key::F7);
     harness.run();
-    let usages = next_message(&mut peer, "textDocument/references");
+    let usages = next_message(&mut harness, &mut peer, "textDocument/references");
     let place = |path: &str, from: u32, to: u32| {
         serde_json::json!({
             "uri": crate::lsp::uri(&dir.path().join(path)),
