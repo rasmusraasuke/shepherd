@@ -2165,6 +2165,26 @@ fn runs_a_configuration_in_a_tab_and_stops_it() {
 }
 
 #[test]
+fn shows_run_configurations_on_the_right_side_of_the_title_bar() {
+    let (mut harness, dir) = harness("run-bar-right");
+    crate::git::tests::commit_all(&Repo::open(dir.path()).unwrap());
+    write_runs(&dir);
+    harness.state().watcher.refresh_now();
+    load_runs(&mut harness, &dir);
+
+    let branch = Repo::open(dir.path()).unwrap().branch();
+    let branch = harness.get_by_label(branch.as_str()).rect();
+    let picker = harness.get_by_label("First").rect();
+    let run = harness.get_by_label("Run").rect();
+    let stop = harness.get_by_label("Stop").rect();
+    assert!(picker.left() > branch.right());
+    assert!(picker.right() <= run.left());
+    assert!(run.right() <= stop.left());
+    assert!(stop.right() > 950.0);
+    assert!(stop.right() <= 1000.0);
+}
+
+#[test]
 fn the_run_picker_chooses_which_configuration_runs_and_reruns_it() {
     let (mut harness, dir) = harness("run-picker");
     write_runs(&dir);

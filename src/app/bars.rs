@@ -22,6 +22,8 @@ const STATUS_WIDTH: f32 = 480.0;
 
 const STATUS_GAP: f32 = 16.0;
 
+const RUN_GAP: f32 = 8.0;
+
 impl App {
     pub(super) fn title_bar(&mut self, ui: &mut egui::Ui) {
         let selected = self.selected_run();
@@ -62,12 +64,28 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let project = self.projects.ui(ui);
                         let op = self.content.flow.branch_ui(ui);
-                        run_action =
-                            run_bar(ui, &self.content.runs, &mut self.workspace.run, running);
                         (project, op, ui.min_rect().right())
                     })
                     .inner;
-                let right = self.checks.ui(ui, bar);
+                let checks = self.checks.ui(ui, bar);
+                let mut right = checks;
+                if !self.content.runs.is_empty() {
+                    let area = egui::Rect::from_min_max(
+                        egui::pos2(bar.left(), bar.top()),
+                        egui::pos2(checks - RUN_GAP, bar.bottom()),
+                    );
+                    let response = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(area)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            run_action =
+                                run_bar(ui, &self.content.runs, &mut self.workspace.run, running);
+                        },
+                    );
+                    right = response.response.rect.left() - RUN_GAP;
+                }
                 self.status_ui(ui, bar, left, right);
                 if let Some(op) = op {
                     self.content.run(op, ui.ctx());
@@ -396,6 +414,8 @@ fn run_bar(
         })
         .unwrap_or_else(|| configurations[0].name.clone());
     *selected = Some(name.clone());
+    let stop = icon_button(ui, Icon::Stop, "Stop", running).then(|| RunAction::Stop(name.clone()));
+    let run = icon_button(ui, Icon::Play, "Run", true).then(|| RunAction::Run(name.clone()));
     let button = theme::dropdown(RichText::new(name.as_str()).strong()).truncate();
     let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
     let (response, _) = MenuButton::from_button(button).config(config).ui(ui, |ui| {
@@ -411,8 +431,6 @@ fn run_bar(
     });
     theme::caret(ui, &response);
     response.on_hover_text("Run configurations");
-    let run = icon_button(ui, Icon::Play, "Run", true).then(|| RunAction::Run(name.clone()));
-    let stop = icon_button(ui, Icon::Stop, "Stop", running).then(|| RunAction::Stop(name.clone()));
     run.or(stop)
 }
 
