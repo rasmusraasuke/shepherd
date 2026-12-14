@@ -69,12 +69,11 @@ impl App {
                         (project, op, ui.min_rect().right())
                     })
                     .inner;
-                let checks = self.checks.ui(ui, bar);
-                let mut right = checks;
+                let mut right = bar.right() - RUN_GAP;
                 if !self.content.runs.is_empty() {
                     let area = egui::Rect::from_min_max(
                         egui::pos2(bar.left(), bar.top()),
-                        egui::pos2(checks - RUN_GAP, bar.bottom()),
+                        egui::pos2(right, bar.bottom()),
                     );
                     let response = ui.scope_builder(
                         egui::UiBuilder::new()
@@ -87,6 +86,11 @@ impl App {
                         },
                     );
                     right = response.response.rect.left() - RUN_GAP;
+                }
+                let middle =
+                    egui::Rect::from_x_y_ranges((left + STATUS_GAP)..=right, bar.y_range());
+                if let Some(checks) = self.checks.ui(ui, middle) {
+                    right = checks.left();
                 }
                 self.git_activity_ui(ui, bar, left, right);
                 if let Some(op) = op {

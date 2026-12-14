@@ -114,10 +114,8 @@ fn paint_run(ui: &egui::Ui, rect: egui::Rect, state: State) {
 }
 
 impl Checks {
-    pub fn ui(&mut self, ui: &mut egui::Ui, bar: egui::Rect) -> f32 {
-        let Some(look) = self.look() else {
-            return bar.right();
-        };
+    pub fn ui(&mut self, ui: &mut egui::Ui, area: egui::Rect) -> Option<egui::Rect> {
+        let look = self.look()?;
         let compact = look.compact && ui.ctx().content_rect().width() < COMPACT;
         let color = if look.failed {
             ui.visuals().error_fg_color
@@ -136,8 +134,10 @@ impl Checks {
             0.0
         };
         let width = PADDING * 2.0 + icon_width + gap + text_width;
+        let middle = ui.ctx().content_rect().center().x - width / 2.0;
+        let left = middle.min(area.right() - width).max(area.left());
         let rect = egui::Rect::from_min_size(
-            egui::pos2(bar.right() - MARGIN - width, bar.center().y - HEIGHT / 2.0),
+            egui::pos2(left, area.center().y - HEIGHT / 2.0),
             egui::vec2(width, HEIGHT),
         );
         let response = ui.interact(
@@ -176,7 +176,7 @@ impl Checks {
             ui.set_max_width(popup_width);
             self.popup_ui(ui);
         });
-        rect.left()
+        Some(rect)
     }
 
     fn popup_width(&self, ctx: &egui::Context) -> f32 {
@@ -513,6 +513,10 @@ mod tests {
     use super::*;
 
     fn show(found: Found) -> Harness<'static, Checks> {
+        show_in(found, 0.0..=900.0)
+    }
+
+    fn show_in(found: Found, across: std::ops::RangeInclusive<f32>) -> Harness<'static, Checks> {
         let mut checks = Checks::new(Some("o/r".to_string()));
         checks.set_commit("main", "abcdef1234");
         checks.found = found;
@@ -520,9 +524,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 700.0))
             .with_context_setup(|ctx| theme::apply(ctx, false))
             .build_ui_state(
-                |ui, checks: &mut Checks| {
-                    let bar =
-                        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 30.0));
+                move |ui, checks: &mut Checks| {
+                    let bar = egui::Rect::from_x_y_ranges(across.clone(), 0.0..=30.0);
                     checks.ui(ui, bar);
                 },
                 checks,
@@ -601,6 +604,20 @@ mod tests {
     fn open_popup(harness: &mut Harness<'_, Checks>) {
         harness.get_by_label("Failed").click();
         harness.run();
+    }
+
+    #[test]
+    fn sits_in_the_middle_of_the_window_when_there_is_room() {
+        let harness = show(Found::LogIn);
+        let rect = harness.get_by_label("Log in to GitHub").rect();
+        assert!((rect.center().x - 450.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn moves_aside_when_the_middle_is_taken() {
+        let harness = show_in(Found::LogIn, 600.0..=900.0);
+        let rect = harness.get_by_label("Log in to GitHub").rect();
+        assert!(rect.left() >= 600.0);
     }
 
     #[test]
