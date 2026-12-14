@@ -1521,13 +1521,17 @@ fn saves_the_layout_when_it_changed() {
 }
 
 fn run_until(harness: &mut Harness<'static, App>, done: impl Fn(&Harness<'static, App>) -> bool) {
+    step_until(harness, done);
+    harness.run();
+}
+
+fn step_until(harness: &mut Harness<'static, App>, done: impl Fn(&Harness<'static, App>) -> bool) {
     let start = Instant::now();
     while !done(harness) {
         assert!(start.elapsed() < Duration::from_secs(5), "timed out");
         harness.step();
         std::thread::sleep(Duration::from_millis(5));
     }
-    harness.run();
 }
 
 #[test]
@@ -2203,7 +2207,7 @@ fn the_run_picker_chooses_which_configuration_runs_and_reruns_it() {
         &tabs[0][1],
         Tab::Run { configuration, .. } if configuration.name == "Say hello"
     ));
-    run_until(&mut harness, |harness| {
+    step_until(&mut harness, |harness| {
         harness
             .state()
             .content
@@ -2213,8 +2217,8 @@ fn the_run_picker_chooses_which_configuration_runs_and_reruns_it() {
     });
 
     harness.get_by_label("Run").click();
-    harness.run();
-    run_until(&mut harness, |harness| {
+    harness.step();
+    step_until(&mut harness, |harness| {
         harness
             .state()
             .content

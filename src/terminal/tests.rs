@@ -611,6 +611,21 @@ fn stops_the_program_of_a_terminal() {
     });
 }
 
+fn wait_for_pid(harness: &mut Harness<'_, Terminals>, path: &std::path::Path) -> libc::pid_t {
+    let start = Instant::now();
+    loop {
+        if let Some(pid) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
+        harness.run();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run_harness(name: &str, script: &str) -> (Harness<'static, Terminals>, TempDir) {
     let dir = TempDir::new(name);
     let launch = crate::run::Launch {
@@ -638,14 +653,7 @@ fn stops_a_process_that_left_the_terminal_group() {
         "python3 -c 'import os,sys,time; os.setsid(); open(sys.argv[1],\"w\").write(str(os.getpid())); time.sleep(60)' detached.pid & echo ready; wait",
     );
     wait_for_screen(&mut harness, "ready");
-    let path = dir.path().join("detached.pid");
-    let start = Instant::now();
-    while !path.exists() {
-        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
-        harness.run();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let pid: libc::pid_t = fs::read_to_string(&path).unwrap().trim().parse().unwrap();
+    let pid = wait_for_pid(&mut harness, &dir.path().join("detached.pid"));
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
 
     harness.state_mut().stop(1);
@@ -686,14 +694,7 @@ fn shutting_the_editor_down_ends_a_process_that_left_the_terminal_group() {
         "python3 -c 'import os,sys,time; os.setsid(); open(sys.argv[1],\"w\").write(str(os.getpid())); time.sleep(60)' detached.pid & echo ready; wait",
     );
     wait_for_screen(&mut harness, "ready");
-    let path = dir.path().join("detached.pid");
-    let start = Instant::now();
-    while !path.exists() {
-        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
-        harness.run();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let pid: libc::pid_t = fs::read_to_string(&path).unwrap().trim().parse().unwrap();
+    let pid = wait_for_pid(&mut harness, &dir.path().join("detached.pid"));
 
     harness.state_mut().shutdown();
 
@@ -711,16 +712,10 @@ fn shutting_the_editor_down_ends_a_process_that_left_the_terminal_group() {
 fn lets_a_run_shut_itself_down_and_show_its_logs() {
     let (mut harness, dir) = run_harness(
         "terminal-stop-graceful",
-        "python3 -c 'import os,signal,sys,time\ndef bye(n, f):\n    print(\"SHUTTING DOWN\", flush=True)\n    sys.exit(0)\nos.setsid()\nopen(sys.argv[1],\"w\").write(str(os.getpid()))\nsignal.signal(signal.SIGTERM, bye)\nwhile True: time.sleep(1)' graceful.pid & echo ready; wait",
+        "python3 -c 'import os,signal,sys,time\ndef bye(n, f):\n    print(\"SHUTTING DOWN\", flush=True)\n    sys.exit(0)\nos.setsid()\nsignal.signal(signal.SIGTERM, bye)\nopen(sys.argv[1],\"w\").write(str(os.getpid()))\nwhile True: time.sleep(1)' graceful.pid & echo ready; wait",
     );
     wait_for_screen(&mut harness, "ready");
-    let path = dir.path().join("graceful.pid");
-    let start = Instant::now();
-    while !path.exists() {
-        assert!(start.elapsed() < Duration::from_secs(5), "no pid file");
-        harness.run();
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_pid(&mut harness, &dir.path().join("graceful.pid"));
 
     harness.state_mut().stop(1);
 

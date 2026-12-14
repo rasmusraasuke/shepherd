@@ -677,10 +677,7 @@ fn outside_marked(name: &str, value: &str, group: libc::pid_t) -> Vec<libc::pid_
 }
 
 fn marked(name: &str, value: &str) -> Vec<libc::pid_t> {
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["eww", "-ax"])
-        .output()
-    else {
+    let Ok(output) = std::process::Command::new("ps").arg("axeww").output() else {
         return Vec::new();
     };
     marked_in(&String::from_utf8_lossy(&output.stdout), name, value)
